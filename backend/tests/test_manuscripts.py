@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 import zipfile
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel, select
@@ -15,8 +17,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from hydra.agents.contracts import ApprovalStatus
 from hydra.agents.policy import FULL_ACCESS
+from hydra.app import create_app
 from hydra.database.models import AgentApproval, AgentAuditLedgerEntry
 from hydra.manuscripts import (
+    EvidenceBindingsError,
+    EvidenceDriftError,
     ManuscriptBuilder,
     ManuscriptPackageService,
     PackageRequest,
@@ -24,6 +29,9 @@ from hydra.manuscripts import (
     bundled_export_dependencies,
     default_template_registry,
 )
+from hydra.reproducibility import ManifestVerifier, verify_manuscript_package
+from hydra.reproducibility.manifest import canonical_content_hash
+from hydra.services.annotations import create_annotation_record, write_sidecar_records
 
 
 @pytest_asyncio.fixture
@@ -100,6 +108,215 @@ def _write_manuscript(root: Path, *, missing_citation: bool = False, hazards: bo
         encoding="utf-8",
     )
     return manuscript
+
+
+def _bind_evidence(root: Path, *, quote: str = "A reproducible finding."):
+    manuscript = _write_manuscript(root)
+    record = create_annotation_record(
+        source_id="attention-source", page=3, char_offset=12, text=quote, quad_points=[0.1] * 8,
+    )
+    sidecar = write_sidecar_records(root, record["source_id"], [record])
+    binding = {
+        "citation_key": "attention2017",
+        "source_id": record["source_id"],
+        "annotation_id": record["sidecar_record_id"],
+        "page": 3,
+        "char_offset": 12,
+        "quote_hash": record["quote_hash"],
+    }
+    bindings_path = manuscript / "evidence-bindings.json"
+    bindings_path.write_text(json.dumps([binding]), encoding="utf-8")
+    return sidecar, binding, bindings_path
+
+
+def _edit_sidecar(sidecar: Path, **changes):
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    payload["records"][0].update(changes)
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_evidence_locked_package_verifies_after_copy_without_project_or_database(session, tmp_path):
+    _, binding, _ = _bind_evidence(tmp_path)
+    approval = await _approved(session, "attention-survey")
+    service = ManuscriptPackageService(
+        tmp_path, session, latex_detector=lambda: {"available": False},
+    )
+    result = await service.create_package(
+        "attention-survey", PackageRequest(approval_id=approval.id, strict_evidence_lock=True),
+    )
+
+    assert result.status == "created"
+    assert result.document.public_dict()["evidence"] == [dict(binding, status="verified")]
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    appendix = json.loads(Path(result.evidence_appendix_path).read_text(encoding="utf-8"))
+    assert appendix["bundle_hash"] == manifest["bundle_hash"]
+    assert appendix["citations"][0]["binding"] == binding
+    assert set(appendix["citations"][0]["annotation"]) == {"text", "page", "char_offset"}
+    assert set(manifest["artifact_hashes"]) == {"manuscript.docx", "manuscript.html", "manuscript.tex"}
+    assert Path(result.outputs["pdf"].download_path) == Path(result.package_dir) / "manuscript.tex"
+    assert Path(result.outputs["html"].path).is_file()
+
+    portable = tmp_path / "portable-copy"
+    shutil.copytree(result.package_dir, portable)
+    verified = await ManifestVerifier().verify(portable)
+    assert verified.ok
+    assert verified.evidence == [dict(binding, status="verified")]
+    assert await ManifestVerifier().verify(portable / "reproducibility-manifest.json") == verified
+
+    (portable / "manuscript.html").write_text("tampered export", encoding="utf-8")
+    assert verify_manuscript_package(portable).hash_mismatches == ["manuscript.html"]
+    shutil.copyfile(Path(result.package_dir) / "manuscript.html", portable / "manuscript.html")
+    manifest["template"] = "tampered template"
+    (portable / "reproducibility-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert verify_manuscript_package(portable).hash_mismatches == ["reproducibility-manifest.json"]
+    shutil.copyfile(result.manifest_path, portable / "reproducibility-manifest.json")
+    (portable / "evidence-appendix.json").unlink()
+    assert verify_manuscript_package(portable).hash_mismatches == ["evidence-appendix.json"]
+
+
+@pytest.mark.asyncio
+async def test_evidence_text_mutation_blocks_strict_export_and_is_verifiable_offline(session, tmp_path):
+    sidecar, binding, _ = _bind_evidence(tmp_path)
+    service = ManuscriptPackageService(tmp_path, session)
+    approval = await _approved(session, "attention-survey")
+    created = await service.create_package(
+        "attention-survey", PackageRequest(approval_id=approval.id, targets=["html"], strict_evidence_lock=True),
+    )
+    _edit_sidecar(sidecar, text="A different finding.")
+    drifted = [dict(binding, status="drifted")]
+
+    with pytest.raises(EvidenceDriftError) as build_error:
+        ManuscriptBuilder(tmp_path).build("attention-survey", strict_evidence_lock=True)
+    assert build_error.value.findings == drifted
+    approval = await _approved(session, "attention-survey")
+    with pytest.raises(EvidenceDriftError) as export_error:
+        await service.create_package(
+            "attention-survey", PackageRequest(approval_id=approval.id, targets=["html"], strict_evidence_lock=True),
+        )
+    assert export_error.value.findings == drifted
+    assert list(Path(created.package_dir).parent.iterdir()) == [Path(created.package_dir)]
+    await session.refresh(approval)
+    assert approval.status == ApprovalStatus.APPROVED.value
+
+    current = await ManifestVerifier().verify(created.package_dir, project_root=tmp_path)
+    assert not current.ok
+    assert current.evidence == [dict(binding, status="verified")]
+    assert current.current_evidence == drifted
+    assert (await ManifestVerifier().verify(created.package_dir)).ok
+
+    report_only = await service.create_package(
+        "attention-survey", PackageRequest(approval_id=approval.id, targets=["html"]),
+    )
+    assert report_only.status == "created"
+    offline = await ManifestVerifier().verify(report_only.package_dir)
+    assert not offline.ok
+    assert offline.evidence == drifted
+    assert offline.hash_mismatches == []
+
+    # Recompute both integrity markers after editing the snapshot. The verifier
+    # must still independently check the locked quote and the recorded status.
+    appendix_path = Path(created.evidence_appendix_path)
+    manifest_path = Path(created.manifest_path)
+    appendix = json.loads(appendix_path.read_bytes())
+    manifest = json.loads(manifest_path.read_bytes())
+    appendix["citations"][0]["annotation"]["text"] = "A different finding."
+    appendix.pop("bundle_hash")
+    manifest.pop("bundle_hash")
+    manifest["evidence_appendix_hash"] = canonical_content_hash(appendix)
+    manifest["bundle_hash"] = canonical_content_hash(manifest)
+    appendix["bundle_hash"] = manifest["bundle_hash"]
+    appendix_path.write_text(json.dumps(appendix), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    tampered = await ManifestVerifier().verify(created.package_dir)
+    assert not tampered.ok
+    assert tampered.hash_mismatches == ["evidence-appendix.json"]
+    assert tampered.evidence == drifted
+
+
+@pytest.mark.asyncio
+async def test_strict_package_rechecks_sidecar_after_approval_lookup(session, tmp_path, monkeypatch):
+    sidecar, binding, _ = _bind_evidence(tmp_path)
+    service = ManuscriptPackageService(tmp_path, session)
+    approval = await _approved(session, "attention-survey")
+    lookup = service._approved_redaction_acks
+
+    async def edit_during_approval(*args, **kwargs):
+        _edit_sidecar(sidecar, text="The sidecar changed during approval.")
+        return await lookup(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_approved_redaction_acks", edit_during_approval)
+    with pytest.raises(EvidenceDriftError) as error:
+        await service.create_package(
+            "attention-survey", PackageRequest(approval_id=approval.id, targets=["html"], strict_evidence_lock=True),
+        )
+    assert error.value.findings == [dict(binding, status="drifted")]
+    assert not (tmp_path / "outputs").exists()
+
+
+@pytest.mark.asyncio
+async def test_evidence_render_failure_leaves_no_partial_package(session, tmp_path, monkeypatch):
+    _bind_evidence(tmp_path)
+    approval = await _approved(session, "attention-survey")
+    service = ManuscriptPackageService(tmp_path, session)
+
+    def fail_to_write_manifest(*args):
+        raise OSError("simulated manuscript manifest write failure")
+
+    monkeypatch.setattr("hydra.manuscripts.package.write_manifest", fail_to_write_manifest)
+    with pytest.raises(OSError, match="manifest write failure"):
+        await service.create_package(
+            "attention-survey", PackageRequest(approval_id=approval.id, targets=["html"], strict_evidence_lock=True),
+        )
+    assert list((tmp_path / "outputs" / "manuscripts" / "attention-survey").iterdir()) == []
+
+
+def test_evidence_locators_and_missing_annotations_are_checked(tmp_path):
+    sidecar, binding, bindings_path = _bind_evidence(tmp_path)
+    builder = ManuscriptBuilder(tmp_path)
+    _edit_sidecar(sidecar, char_offset=13)
+    assert builder.build("attention-survey").public_dict()["evidence"] == [dict(binding, status="drifted")]
+    sidecar.unlink()
+    assert builder.build("attention-survey").public_dict()["evidence"] == [dict(binding, status="missing_annotation")]
+    bindings_path.write_text(json.dumps([dict(binding, citation_key="not-cited")]), encoding="utf-8")
+    with pytest.raises(EvidenceBindingsError, match="absent from the manuscript"):
+        builder.build("attention-survey")
+
+
+def test_evidence_http_preview_strict_failure_and_package_verification(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    sidecar, binding, _ = _bind_evidence(tmp_path)
+    client = TestClient(create_app())
+    base = "/api/writing/manuscripts/attention-survey"
+    _edit_sidecar(sidecar, text="A changed quote.")
+
+    preview = client.get(f"{base}/export-preview")
+    assert preview.status_code == 200
+    assert preview.json()["document"]["evidence"] == [dict(binding, status="drifted")]
+    blocked = client.post(f"{base}/package", json={"strict_evidence_lock": True})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["citations"] == [dict(binding, status="drifted")]
+
+    directory = tmp_path / "outputs" / "manuscripts" / "attention-survey" / "test-package"
+    directory.mkdir(parents=True)
+    (directory / "reproducibility-manifest.json").write_text('{"schema":"hydralab.manuscript-reproducibility.v2"}')
+    assert not client.get(f"{base}/packages/test-package/verify").json()["ok"]
+    assert client.get(f"{base}/packages/missing/verify").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_evidence_appendix_quote_is_covered_by_export_redaction(session, tmp_path):
+    _bind_evidence(tmp_path, quote="Synthetic secret-shaped text: " + "sk-" + "x" * 16)
+    service = ManuscriptPackageService(tmp_path, session)
+    preview = await service.preview("attention-survey")
+
+    assert preview.redaction.items[0].category == "secrets"
+    approval = await _approved(session, "attention-survey")
+    result = await service.create_package(
+        "attention-survey", PackageRequest(approval_id=approval.id, targets=["html"], strict_evidence_lock=True),
+    )
+    assert result.status == "redaction_blocked"
+    assert not (tmp_path / "outputs").exists()
 
 
 async def _approved(
@@ -242,6 +459,10 @@ async def test_hl_write_35_hl_write_36_package_embeds_ledger_and_manifest(sessio
     assert manifest["export_targets"] == ["docx", "html"]
     assert manifest["template"] == "generic-academic"
     assert manifest["cited_sources"][0]["title"] == "Attention Is All You Need"
+    assert manifest["schema"] == "hydralab.manuscript-reproducibility.v1"
+    assert "evidence" not in result.document.public_dict()
+    assert "evidence_appendix_path" not in result.public_dict()
+    assert not (Path(result.package_dir) / "evidence-appendix.json").exists()
 
 
 @pytest.mark.asyncio

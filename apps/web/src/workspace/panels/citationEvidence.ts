@@ -1,4 +1,4 @@
-import type { CitationRecord, ClaimRecord, EvidenceRecord, ReviewItem, SourceRecord } from "../../lib/api";
+import type { CitationEvidenceFinding, CitationRecord, ClaimRecord, EvidenceRecord, ReviewItem, SourceRecord } from "../../lib/api";
 
 export type StatusTone = "ok" | "warn" | "danger" | "muted";
 
@@ -7,6 +7,12 @@ export type StatusBadge = {
   tone: StatusTone;
   // Non-color-only indicator so status is legible without relying on color.
   symbol: string;
+};
+
+export const evidenceLockBadges: Record<CitationEvidenceFinding["status"], StatusBadge> = {
+  verified: { label: "Verified", tone: "ok", symbol: "✓" },
+  drifted: { label: "Evidence changed", tone: "danger", symbol: "!" },
+  missing_annotation: { label: "Annotation missing", tone: "danger", symbol: "?" },
 };
 
 // HL-CITE-13: claim status surface renders weak/unsupported/missing indicators.

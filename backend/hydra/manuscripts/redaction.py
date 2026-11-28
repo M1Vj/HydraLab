@@ -27,7 +27,16 @@ class RedactionScanner:
             absolute = self.project_root / relpath
             if absolute.is_file() and _looks_like_secret(absolute):
                 items.append(_item("secrets", relpath, "file contains a raw secret-shaped token"))
-        return RedactionReport(items=items)
+        for finding in document.evidence:
+            if finding.annotation and text_contains_secret(finding.annotation.text):
+                binding = finding.binding
+                location = f"annotation:{binding.source_id}/{binding.annotation_id}"
+                fingerprint = hashlib.sha256(finding.annotation.text.encode("utf-8")).hexdigest()
+                items.append(_item(
+                    "secrets", location, "bound annotation quote contains a raw secret-shaped token",
+                    fingerprint=fingerprint,
+                ))
+        return RedactionReport(items=list(dict.fromkeys(items)))
 
     def _candidate_paths(self, document: ManuscriptDocument) -> list[str]:
         base = Path("writing") / "manuscripts" / document.manuscript_id
@@ -55,8 +64,11 @@ class RedactionScanner:
         return None, None
 
 
-def _item(category: str, relpath: str, reason: str) -> RedactionItem:
-    digest = hashlib.sha256(f"{category}:{relpath}".encode("utf-8")).hexdigest()[:12]
+def _item(category: str, relpath: str, reason: str, *, fingerprint: str = "") -> RedactionItem:
+    key = f"{category}:{relpath}"
+    if fingerprint:
+        key = f"{key}:{fingerprint}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     return RedactionItem(id=f"redact-{digest}", category=category, path=relpath, reason=reason)
 
 

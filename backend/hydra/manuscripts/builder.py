@@ -9,6 +9,13 @@ from typing import Any
 
 from ruamel.yaml import YAML
 
+from hydra.reproducibility.evidence import (
+    EVIDENCE_BINDINGS,
+    EVIDENCE_BINDINGS_NAME,
+    EvidenceBinding,
+    EvidenceFinding,
+    check_project_evidence,
+)
 from hydra.services.writing import global_defaults_from_settings, parse_paper_yaml, resolve_manuscript_format
 from hydra.settings.toml_config import default_settings
 
@@ -25,12 +32,25 @@ class ManuscriptBuildError(ValueError):
     """Raised when a manuscript source folder cannot be assembled."""
 
 
+class EvidenceBindingsError(ManuscriptBuildError):
+    """Raised when a manuscript's evidence declaration or sidecar is invalid."""
+
+
+class EvidenceDriftError(ManuscriptBuildError):
+    def __init__(self, findings: list[EvidenceFinding]) -> None:
+        self.findings = [finding.report() for finding in findings if finding.status != "verified"]
+        super().__init__("Strict evidence lock requires every bound citation to verify.")
+
+    def public_dict(self) -> dict[str, object]:
+        return {"reason": "evidence-drift", "message": str(self), "citations": self.findings}
+
+
 class ManuscriptBuilder:
     def __init__(self, project_root: Path, *, registry: TemplateRegistry | None = None) -> None:
         self.project_root = Path(project_root)
         self.registry = registry or default_template_registry()
 
-    def build(self, manuscript: str) -> ManuscriptDocument:
+    def build(self, manuscript: str, *, strict_evidence_lock: bool = False) -> ManuscriptDocument:
         manuscript = _safe_name(manuscript)
         source_dir = self.project_root / "writing" / "manuscripts" / manuscript
         if not source_dir.is_dir():
@@ -55,6 +75,12 @@ class ManuscriptBuilder:
             source_files.append("paper.yaml")
         if (source_dir / "authorship.yaml").exists():
             source_files.append("authorship.yaml")
+        bindings_path = source_dir / EVIDENCE_BINDINGS_NAME
+        evidence = []
+        if bindings_path.exists():
+            bindings = _read_evidence_bindings(bindings_path, citation_keys)
+            evidence = self.check_evidence(bindings, strict=strict_evidence_lock)
+            source_files.append(EVIDENCE_BINDINGS_NAME)
 
         return ManuscriptDocument(
             manuscript_id=manuscript,
@@ -68,7 +94,17 @@ class ManuscriptBuilder:
             references=references,
             source_files=sorted(set(source_files)),
             include_paths=[str(item) for item in raw_paper.get("include_paths") or []],
+            evidence=evidence,
         )
+
+    def check_evidence(self, bindings: list[EvidenceBinding], *, strict: bool) -> list[EvidenceFinding]:
+        try:
+            findings = check_project_evidence(self.project_root, bindings)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise EvidenceBindingsError("Unable to read the bound annotation sidecars.") from exc
+        if strict and any(finding.status != "verified" for finding in findings):
+            raise EvidenceDriftError(findings)
+        return findings
 
     def _paper_yaml(self, source_dir: Path) -> dict[str, Any]:
         path = source_dir / "paper.yaml"
@@ -184,6 +220,18 @@ class ManuscriptBuilder:
 def _references_from_json(path: Path) -> dict[str, dict[str, Any]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     return _references_from_data(data)
+
+
+def _read_evidence_bindings(path: Path, citation_keys: list[str]) -> list[EvidenceBinding]:
+    try:
+        if not path.resolve().is_relative_to(path.parent.resolve()):
+            raise ValueError("binding file is outside the manuscript folder")
+        bindings = EVIDENCE_BINDINGS.validate_json(path.read_bytes())
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise EvidenceBindingsError(f"{EVIDENCE_BINDINGS_NAME} must contain a valid list of citation bindings.") from exc
+    if any(binding.citation_key not in citation_keys for binding in bindings):
+        raise EvidenceBindingsError(f"{EVIDENCE_BINDINGS_NAME} refers to a citation key absent from the manuscript.")
+    return bindings
 
 
 def _references_from_yaml(path: Path) -> dict[str, dict[str, Any]]:

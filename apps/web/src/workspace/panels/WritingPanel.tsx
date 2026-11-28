@@ -27,6 +27,7 @@ import {
   type ManuscriptPackageResponse,
 } from "../../lib/api";
 import type { PanelComponentProps } from "../panelRegistry";
+import { evidenceLockBadges } from "./citationEvidence";
 import { EmptyState, FailureState, LoadingState, PanelScaffold } from "./PanelState";
 import {
   allowedDocxActions,
@@ -79,6 +80,7 @@ export function WritingPanel({ announce }: PanelComponentProps) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<Error | null>(null);
   const [ackCitationIssues, setAckCitationIssues] = useState(false);
+  const [strictEvidenceLock, setStrictEvidenceLock] = useState(false);
   const [ackRedactions, setAckRedactions] = useState<string[]>([]);
   const [approvalId, setApprovalId] = useState("");
   const [packageNotice, setPackageNotice] = useState("");
@@ -144,6 +146,7 @@ export function WritingPanel({ announce }: PanelComponentProps) {
     setPreviewError(null);
     setPackageNotice("");
     setAckCitationIssues(false);
+    setStrictEvidenceLock(false);
     setAckRedactions([]);
     try {
       setPreview(await getManuscriptExportPreview(name));
@@ -252,6 +255,7 @@ export function WritingPanel({ announce }: PanelComponentProps) {
         targets: ["docx", "latex", "html", "pdf"],
         acknowledge_citation_issues: ackCitationIssues,
         acknowledged_redaction_item_ids: ackRedactions,
+        strict_evidence_lock: strictEvidenceLock,
       });
       setPreview(result);
       if (result.status === "created") {
@@ -531,6 +535,30 @@ export function WritingPanel({ announce }: PanelComponentProps) {
                 </div>
               )}
 
+              {!!preview.document.evidence?.length && (
+                <div>
+                  <strong>Citation evidence</strong>
+                  <ul>
+                    {preview.document.evidence.map((finding, index) => {
+                      const badge = evidenceLockBadges[finding.status];
+                      return (
+                        <li key={index}>
+                          {finding.citation_key}, page {finding.page} · {badge.symbol} {badge.label}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={strictEvidenceLock}
+                      onChange={(event) => setStrictEvidenceLock(event.target.checked)}
+                    />{" "}
+                    Require all bound citations to verify
+                  </label>
+                </div>
+              )}
+
               <div className="redaction-list" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <strong>Redaction decisions</strong>
                 {preview.redaction.items.length === 0 ? (
@@ -579,6 +607,7 @@ export function WritingPanel({ announce }: PanelComponentProps) {
                     ))}
                   </dl>
                   {preview.manifest_path && <small>Manifest: {preview.manifest_path}</small>}
+                  {preview.evidence_appendix_path && <div><small>Evidence appendix: {preview.evidence_appendix_path}</small></div>}
                 </div>
               )}
 

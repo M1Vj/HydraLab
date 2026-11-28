@@ -13,12 +13,15 @@ export type PdfAnnotationRecord = {
   color: string;
   rev: number;
   content_hash: string;
+  quote_hash?: string;
+  char_offset?: number;
   link_state: "live" | "target_trashed" | string;
   trust_origin: "user" | string;
 };
 
 export type AnnotationDraft = {
   page: number;
+  char_offset?: number;
   text: string;
   quad_points: number[];
   type: AnnotationType;

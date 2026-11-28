@@ -1,6 +1,7 @@
 from hydra.services.annotations.index import AnnotationIndexer
 from hydra.services.annotations.sidecar import (
     annotation_sidecar_path,
+    compute_quote_hash,
     compute_record_hash,
     create_annotation_record,
     external_edit_requires_reindex,
@@ -14,6 +15,7 @@ from hydra.services.annotations.sidecar import (
 __all__ = [
     "AnnotationIndexer",
     "annotation_sidecar_path",
+    "compute_quote_hash",
     "compute_record_hash",
     "create_annotation_record",
     "external_edit_requires_reindex",

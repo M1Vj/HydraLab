@@ -11,6 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from hydra.reproducibility.evidence import EVIDENCE_APPENDIX_NAME, EVIDENCE_APPENDIX_SCHEMA
+from hydra.reproducibility.manifest import (
+    EVIDENCE_MANIFEST_SCHEMA,
+    MANUSCRIPT_MANIFEST_SCHEMA,
+    canonical_content_hash,
+    file_content_hash,
+)
 from hydra.services.docx.adapters import PythonDocxAdapter
 
 from .models import CitationValidation, ManuscriptDocument
@@ -160,7 +167,7 @@ def write_manifest(
     path.parent.mkdir(parents=True, exist_ok=True)
     cited_sources = [document.references[key] for key in document.citation_keys if key in document.references]
     payload: dict[str, Any] = {
-        "schema": "hydralab.manuscript-reproducibility.v1",
+        "schema": MANUSCRIPT_MANIFEST_SCHEMA,
         "manuscript_id": document.manuscript_id,
         "export_targets": [target for target, output in outputs.items() if output.status in {"created", "compiler-missing"}],
         "template": document.template_id,
@@ -168,6 +175,28 @@ def write_manifest(
         "cited_sources": cited_sources,
         "validation": validation.public_dict(),
     }
+    if document.evidence:
+        appendix = {
+            "schema_version": EVIDENCE_APPENDIX_SCHEMA,
+            "manuscript_id": document.manuscript_id,
+            "citations": [finding.model_dump() for finding in document.evidence],
+        }
+        payload.update(
+            schema=EVIDENCE_MANIFEST_SCHEMA,
+            citation_keys=document.citation_keys,
+            evidence_appendix_hash=canonical_content_hash(appendix),
+            artifact_hashes={
+                Path(output.path).name: file_content_hash(Path(output.path))
+                for output in outputs.values()
+                if output.status == "created" and output.path
+            },
+        )
+        bundle_hash = canonical_content_hash(payload)
+        payload["bundle_hash"] = bundle_hash
+        appendix["bundle_hash"] = bundle_hash
+        (path.parent / EVIDENCE_APPENDIX_NAME).write_text(
+            json.dumps(appendix, sort_keys=True, indent=2), encoding="utf-8"
+        )
     path.write_text(json.dumps(payload, sort_keys=True, indent=2), encoding="utf-8")
 
 
