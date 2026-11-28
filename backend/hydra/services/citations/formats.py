@@ -17,7 +17,7 @@ import rispy
 from bibtexparser.bparser import BibTexParser
 from bibtexparser.bwriter import BibTexWriter
 from bibtexparser.customization import author as split_author
-from bibtexparser.customization import convert_to_unicode
+from bibtexparser.latexenc import latex_to_unicode
 
 
 class CitationParseError(ValueError):
@@ -87,9 +87,13 @@ _CSL_TO_RIS_TYPE = {
 
 _STOP_WORDS = {"a", "an", "the", "on", "of", "in", "for", "and", "to", "is", "at"}
 _ENTRY_START = re.compile(r"@(\w+)\s*\{\s*([^,\s]+)\s*,", re.IGNORECASE)
+_PAGE_RANGE = re.compile(r"(.+?)\s*(?:--|[-–])\s*(.+)")
+_BIBTEX_BRACE_ESCAPES = {"{": r"{\textbraceleft}", "}": r"{\textbraceright}"}
+_BIBTEX_LITERAL_BRACES = {escaped: brace for brace, escaped in _BIBTEX_BRACE_ESCAPES.items()}
+_BIBTEX_BRACE_TOKEN = re.compile("(" + "|".join(map(re.escape, _BIBTEX_LITERAL_BRACES)) + ")")
 
 
-def _clean_authors_to_csl(author_field: str) -> list[dict[str, str]]:
+def parse_citation_authors(author_field: str) -> list[dict[str, str]]:
     parts = [a.strip() for a in re.split(r"\s+and\s+", author_field) if a.strip()]
     people: list[dict[str, str]] = []
     for part in parts:
@@ -125,7 +129,7 @@ def _year_from_csl(item: dict[str, Any]) -> str:
     return ""
 
 
-def _issued_from_year(year: Any) -> dict[str, Any] | None:
+def issued_from_year(year: Any) -> dict[str, Any] | None:
     if year in (None, ""):
         return None
     match = re.search(r"\d{4}", str(year))
@@ -151,7 +155,7 @@ def bibtex_to_csl_json(text: str) -> list[dict[str, Any]]:
 
     parser = BibTexParser(common_strings=True)
     parser.ignore_nonstandard_types = False
-    parser.customization = lambda record: convert_to_unicode(split_author(record))
+    parser.customization = split_author
     try:
         database = bibtexparser.loads(text, parser=parser)
     except Exception as exc:  # bibtexparser raises assorted exceptions
@@ -177,14 +181,13 @@ def _bibtex_entry_to_csl(entry: dict[str, Any]) -> dict[str, Any]:
         "type": _BIBTEX_TO_CSL_TYPE.get(str(entry.get("ENTRYTYPE", "")).lower(), "article"),
     }
     if entry.get("title"):
-        csl["title"] = _strip_braces(entry["title"])
+        csl["title"] = _decode_bibtex_value(entry["title"])
     author = entry.get("author")
     if author:
         if isinstance(author, list):
-            csl["author"] = _clean_authors_to_csl(" and ".join(author))
-        else:
-            csl["author"] = _clean_authors_to_csl(author)
-    issued = _issued_from_year(entry.get("year"))
+            author = " and ".join(author)
+        csl["author"] = parse_citation_authors(_decode_bibtex_value(author))
+    issued = issued_from_year(entry.get("year"))
     if issued:
         csl["issued"] = issued
     for src, dst in (
@@ -200,33 +203,41 @@ def _bibtex_entry_to_csl(entry: dict[str, Any]) -> dict[str, Any]:
     ):
         value = entry.get(src)
         if value:
-            csl[dst] = _strip_braces(value) if isinstance(value, str) else value
+            csl[dst] = _decode_bibtex_value(value) if isinstance(value, str) else value
     if entry.get("keywords"):
-        csl["keyword"] = _strip_braces(entry["keywords"])
+        csl["keyword"] = _decode_bibtex_value(entry["keywords"])
     return csl
 
 
 def _escape_bibtex_value(value: str) -> str:
-    """Sanitize a field value so it cannot corrupt the ``{...}``-delimited entry.
+    # bibtexparser counts even backslash-escaped braces as delimiters. These
+    # balanced TeX commands preserve the literal characters in plain-text CSL.
+    return re.sub(r"[{}]", lambda match: _BIBTEX_BRACE_ESCAPES[match[0]], value)
 
-    A stray brace in a title/author closes the field early and breaks the whole
-    record (unparseable .bib). bibtexparser's reader counts braces literally and
-    does NOT honor ``\\{`` / ``\\}`` escapes, so the only way to guarantee a
-    parseable record is to drop braces. These values are plain-text CSL (import
-    already strips protective braces via ``_strip_braces``), so there is no
-    semantic brace to preserve.
-    """
-    return value.replace("{", "").replace("}", "")
+
+def _decode_bibtex_value(value: str) -> str:
+    return "".join(
+        _BIBTEX_LITERAL_BRACES[part] if part in _BIBTEX_LITERAL_BRACES else latex_to_unicode(part)
+        for part in _BIBTEX_BRACE_TOKEN.split(value)
+    ).strip()
 
 
 def csl_json_to_bibtex(items: list[dict[str, Any]]) -> str:
     database = bibtexparser.bibdatabase.BibDatabase()
     entries = []
-    for index, item in enumerate(items):
+    keys: set[str] = set()
+    for item in items:
         entry_type = _CSL_TO_BIBTEX_TYPE.get(str(item.get("type", "")), "article")
+        base = re.sub(r"[^A-Za-z0-9_:.+-]", "", str(item.get("id") or "")) or citation_key(item)
+        key = base
+        suffix = 2
+        while key in keys:
+            key = f"{base}-{suffix}"
+            suffix += 1
+        keys.add(key)
         entry: dict[str, Any] = {
             "ENTRYTYPE": entry_type,
-            "ID": item.get("id") or citation_key(item) or f"entry{index + 1}",
+            "ID": key,
         }
         if item.get("title"):
             entry["title"] = _escape_bibtex_value(str(item["title"]))
@@ -277,9 +288,9 @@ def _ris_entry_to_csl(entry: dict[str, Any]) -> dict[str, Any]:
         csl["title"] = entry.get("title") or entry.get("primary_title")
     authors = entry.get("authors") or entry.get("first_authors") or []
     if authors:
-        csl["author"] = _clean_authors_to_csl(" and ".join(authors))
+        csl["author"] = parse_citation_authors(" and ".join(authors))
     year = entry.get("year") or entry.get("publication_year")
-    issued = _issued_from_year(year)
+    issued = issued_from_year(year)
     if issued:
         csl["issued"] = issued
     for src, dst in (
@@ -287,13 +298,19 @@ def _ris_entry_to_csl(entry: dict[str, Any]) -> dict[str, Any]:
         ("secondary_title", "container-title"),
         ("publisher", "publisher"),
         ("doi", "DOI"),
-        ("url", "URL"),
         ("volume", "volume"),
         ("number", "issue"),
         ("abstract", "abstract"),
     ):
         if entry.get(src):
             csl[dst] = entry[src]
+    if urls := entry.get("urls"):
+        csl["URL"] = urls[0]
+    if start_page := entry.get("start_page"):
+        end_page = entry.get("end_page")
+        csl["page"] = f"{start_page}-{end_page}" if end_page else start_page
+    elif end_page := entry.get("end_page"):
+        csl["page"] = end_page
     return csl
 
 
@@ -317,13 +334,21 @@ def csl_json_to_ris(items: list[dict[str, Any]]) -> str:
             ("container-title", "journal_name"),
             ("publisher", "publisher"),
             ("DOI", "doi"),
-            ("URL", "url"),
             ("volume", "volume"),
             ("issue", "number"),
             ("abstract", "abstract"),
         ):
             if item.get(src):
                 entry[dst] = str(item[src])
+        if item.get("URL"):
+            entry["urls"] = [str(item["URL"])]
+        if item.get("page"):
+            page = str(item["page"]).strip()
+            page_range = _PAGE_RANGE.fullmatch(page)
+            if page_range:
+                entry["start_page"], entry["end_page"] = (part.strip() for part in page_range.groups())
+            elif page:
+                entry["start_page"] = page
         entries.append(entry)
     return rispy.dumps(entries)
 
@@ -354,7 +379,3 @@ def citation_key(item: dict[str, Any]) -> str:
     if not key:
         return re.sub(r"[^a-z0-9]", "", str(item.get("id") or "anon").lower()) or "anon"
     return key
-
-
-def _strip_braces(value: str) -> str:
-    return value.replace("{", "").replace("}", "").strip()

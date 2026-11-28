@@ -1,15 +1,20 @@
 import json
+import os
 import sqlite3
+import tomllib
+from pathlib import Path
 
+import keyring.core
 import pytest
 from fastapi.testclient import TestClient
+from keyring.backends.fail import Keyring as FailingKeyring
 
 from hydra.app import create_app
 from hydra.research import _safe_parse_xml, normalize_arxiv_entry, normalize_openalex_work, normalize_unpaywall_work
 from hydra.settings.consent import ConsentGates
 from hydra.settings.indexing import resolve_indexing_policy
-from hydra.settings.secrets import InMemorySecretStore, ProviderSecretService
-from hydra.settings.toml_config import REQUIRED_SETTINGS_SECTIONS, SettingsValidationError, load_settings, save_settings
+from hydra.settings.secrets import InMemorySecretStore, KeyringSecretStore, ProviderSecretService
+from hydra.settings.toml_config import REQUIRED_SETTINGS_SECTIONS, SettingsValidationError, default_settings, load_settings, save_settings
 from hydra.storage.project import create_project
 from hydra.storage.runtime import BackendRuntime, choose_bind_host
 
@@ -127,7 +132,7 @@ def test_settings_persist_without_storing_secret_values_and_export_workspace(tmp
     assert export["tasks"][0]["title"] == "Trace task"
 
 
-def test_hl_core_05_settings_round_trip_preserves_unknown_keys_and_requires_sections(tmp_path):
+def test_hl_core_05_settings_round_trip_preserves_unknown_keys_and_requires_tables(tmp_path):
     settings_path = tmp_path / "settings.toml"
     settings = {section: {} for section in REQUIRED_SETTINGS_SECTIONS}
     settings["schema"] = {"version": 1, "hydralab_version": "0.1.0"}
@@ -142,12 +147,123 @@ def test_hl_core_05_settings_round_trip_preserves_unknown_keys_and_requires_sect
     assert reloaded.data["workspace"]["experimental_panels"] == ["graph", "timeline"]
 
     invalid = tmp_path / "invalid.toml"
-    missing_privacy = {section: {} for section in REQUIRED_SETTINGS_SECTIONS if section != "privacy"}
-    missing_privacy["schema"] = {"version": 1, "hydralab_version": "0.1.0"}
-    save_settings(invalid, missing_privacy, validate=False)
+    invalid.write_text('privacy = "disabled"\n')
 
     with pytest.raises(SettingsValidationError, match=r"\[privacy\]"):
         load_settings(invalid)
+
+
+def test_settings_api_migrates_and_persists_missing_updater(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "db"))
+    monkeypatch.setenv("HYDRALAB_APP_DATA_ROOT", str(tmp_path))
+    settings_path = tmp_path / "settings.toml"
+    older = default_settings()
+    del older["updater"]
+    older["workspace"]["experimental_panels"] = ["graph"]
+    save_settings(settings_path, older, validate=False)
+
+    response = TestClient(create_app()).get("/api/settings")
+
+    assert response.status_code == 200
+    assert response.json()["global_settings"]["updater"] == default_settings()["updater"]
+    assert tomllib.loads(settings_path.read_text())["workspace"]["experimental_panels"] == ["graph"]
+    assert tomllib.loads(settings_path.read_text())["updater"] == default_settings()["updater"]
+
+
+def test_settings_api_preserves_corrupt_toml_and_recovers_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "db"))
+    monkeypatch.setenv("HYDRALAB_APP_DATA_ROOT", str(tmp_path))
+    settings_path = tmp_path / "settings.toml"
+    corrupt = b'[workspace]\ntheme = "truncated'
+    settings_path.write_bytes(corrupt)
+
+    client = TestClient(create_app())
+    response = client.get("/api/settings")
+
+    assert response.status_code == 200
+    assert response.json()["global_settings"] == default_settings()
+    assert tomllib.loads(settings_path.read_text()) == default_settings()
+    assert client.get("/api/settings").status_code == 200
+    [backup] = tmp_path.glob("settings.toml.corrupt-*")
+    assert backup.name.endswith("Z")
+    assert backup.read_bytes() == corrupt
+
+
+def test_settings_save_syncs_temp_and_preserves_previous_file_if_replace_fails(tmp_path, monkeypatch):
+    settings_path = tmp_path / "settings.toml"
+    previous = default_settings()
+    save_settings(settings_path, previous)
+    new_settings = {**previous, "workspace": {"theme": "dark"}}
+    real_fsync = os.fsync
+    real_replace = os.replace
+    calls = []
+
+    def fsync(fd):
+        calls.append("fsync")
+        real_fsync(fd)
+
+    def replace(source, destination):
+        calls.append("replace")
+        assert Path(source).parent == Path(destination).parent == tmp_path
+        assert tomllib.loads(Path(source).read_text()) == new_settings
+        assert tomllib.loads(settings_path.read_text()) == previous
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        save_settings(settings_path, new_settings)
+    assert calls == ["fsync", "replace"]
+    assert tomllib.loads(settings_path.read_text()) == previous
+    assert list(tmp_path.iterdir()) == [settings_path]
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    save_settings(settings_path, new_settings)
+    assert tomllib.loads(settings_path.read_text()) == new_settings
+    assert list(tmp_path.iterdir()) == [settings_path]
+
+
+@pytest.fixture
+def failed_keyring(monkeypatch):
+    monkeypatch.setattr(keyring.core, "_keyring_backend", FailingKeyring())
+    return KeyringSecretStore()
+
+
+def test_unavailable_keyring_has_no_secret_and_rejects_mutations(failed_keyring):
+    from hydra.settings.secrets import SecretStoreError
+
+    store = failed_keyring
+    assert store.get_password("hydralab/openai", "api_key") is None
+    assert not ProviderSecretService(store).has_provider_secret("openai")
+    with pytest.raises(SecretStoreError, match="System keyring"):
+        store.set_password("hydralab/openai", "api_key", "test-only-value")
+    with pytest.raises(SecretStoreError, match="System keyring"):
+        store.delete_password("hydralab/openai", "api_key")
+
+
+def test_settings_api_degrades_cleanly_when_keyring_is_unavailable(tmp_path, monkeypatch, failed_keyring):
+    import hydra.app as app_module
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "db"))
+    monkeypatch.setenv("HYDRALAB_APP_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(app_module, "_secret_store", lambda: failed_keyring)
+    client = TestClient(create_app())
+    ref = "keychain:hydralab/openai"
+    configured = client.put("/api/settings/provider", json={"provider": "openai", "model": "gpt-4o", "api_key_ref": ref})
+    assert configured.status_code == 200
+
+    response = client.get("/api/settings")
+    assert response.status_code == 200
+    [provider] = response.json()["provider_settings"]
+    assert provider["secret_ref"] == ref
+    assert provider["resolved"] is False
+
+    raw = "test-only-value"
+    rejected = client.post("/api/settings/provider/secret", json={"provider": "openai", "secret": raw})
+    assert rejected.status_code == 503
+    assert "System keyring" in rejected.json()["detail"]
+    assert raw not in rejected.text
+    assert not load_settings(tmp_path / "settings.toml").data["providers"]["accounts"]
 
 
 def test_hl_core_08_single_instance_runtime_lock_reclaims_stale_and_never_binds_non_loopback(tmp_path):

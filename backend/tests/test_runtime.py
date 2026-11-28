@@ -165,6 +165,42 @@ def test_hl_core_08_lifespan_writes_and_removes_runtime_files(tmp_path, monkeypa
     assert not (tmp_path / "app-data" / "runtime" / "backend.json").exists()
     assert not (tmp_path / "project" / ".hydralab" / "runtime" / "backend.json").exists()
 
+
+@pytest.mark.parametrize("server_fails", [False, True])
+def test_serve_app_data_root_flag_reaches_uvicorn_and_restores_env(tmp_path, monkeypatch, server_fails):
+    from hydra import serve
+    from hydra.storage.app_data import app_data_root
+
+    previous_root = tmp_path / "previous"
+    override = tmp_path / "override"
+    monkeypatch.setenv("HYDRALAB_APP_DATA_ROOT", str(previous_root))
+    monkeypatch.delenv("HYDRALAB_RUNTIME_MANAGED", raising=False)
+    monkeypatch.setenv("HYDRALAB_PORT", "9999")
+    monkeypatch.setattr(sys, "argv", ["hydralab", "--app-data-root", str(override)])
+
+    def run(app, **kwargs):
+        assert app == "hydra.app:app"
+        assert os.environ["HYDRALAB_APP_DATA_ROOT"] == str(override)
+        assert app_data_root() == override
+        assert (override / "runtime" / "backend.json").is_file()
+        assert os.environ["HYDRALAB_RUNTIME_MANAGED"] == "1"
+        if server_fails:
+            raise RuntimeError("simulated server failure")
+
+    monkeypatch.setattr(serve.uvicorn, "run", run)
+    if server_fails:
+        with pytest.raises(RuntimeError, match="simulated server failure"):
+            serve.main()
+    else:
+        with pytest.raises(SystemExit) as exit_info:
+            serve.main()
+        assert exit_info.value.code == 0
+    assert app_data_root() == previous_root
+    assert "HYDRALAB_RUNTIME_MANAGED" not in os.environ
+    assert os.environ["HYDRALAB_PORT"] == "9999"
+    assert not (override / "runtime" / "backend.json").exists()
+    assert not previous_root.exists()
+
 def test_windows_lock_helper_uses_msvcrt_when_fcntl_unavailable(tmp_path, monkeypatch):
     calls: list[tuple[int, int]] = []
 

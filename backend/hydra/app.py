@@ -182,14 +182,11 @@ from hydra.services.export import (
     export_options,
     restore_project,
     safe_sqlite_backup,
-    to_bibtex,
-    to_csl_json,
-    to_ris,
 )
 from hydra.services.export.bundle import ExportOptions
 from hydra.storage.project import evaluate_git_init, reindex_notes_from_canonical_files
 from hydra.settings.toml_config import load_settings, save_settings
-from hydra.settings.secrets import InMemorySecretStore, KeyringSecretStore, ProviderSecretService, SecretStore
+from hydra.settings.secrets import InMemorySecretStore, KeyringSecretStore, ProviderSecretService, SecretStore, SecretStoreError
 from hydra.providers import MockProvider, ProviderRouter, RoutingPolicy, RunBudget, build_provider
 from hydra.services.assistant import AssistantConfig, AssistantService, ProviderCache
 from hydra.skills.registry import (
@@ -3649,7 +3646,10 @@ def create_app() -> FastAPI:
     async def save_provider_secret(request: ProviderSecretRequest) -> dict[str, object]:
         service = ProviderSecretService(secret_store)
         settings_path = app_data_root() / "settings.toml"
-        service.save_provider_secret(settings_path, request.provider, "api_key", request.secret)
+        try:
+            service.save_provider_secret(settings_path, request.provider, "api_key", request.secret)
+        except SecretStoreError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         return {"secret_ref": f"keychain:hydralab/{request.provider}"}
 
     @app.get("/api/settings")
@@ -3946,13 +3946,9 @@ def create_app() -> FastAPI:
     @app.post("/api/export/citations")
     async def export_citations(request: CitationExportRequest, session: AsyncSession = Depends(get_session)) -> PlainTextResponse:
         repo = Repository(session)
-        sources = await repo.list_sources(project_id=request.project_id)
-        if request.source_ids:
-            wanted = set(request.source_ids)
-            sources = [s for s in sources if s["id"] in wanted]
-        serializer = {"bibtex": to_bibtex, "csl": to_csl_json, "ris": to_ris}[request.format]
+        text = await repo.export_sources(request.format, source_ids=request.source_ids or None, project_id=request.project_id)
         media = "application/json" if request.format == "csl" else "text/plain"
-        return PlainTextResponse(serializer(sources), media_type=media)
+        return PlainTextResponse(text, media_type=media)
 
     @app.post("/api/export/project-zip")
     async def export_project_zip(request: ProjectZipRequest, session: AsyncSession = Depends(get_session)) -> StreamingResponse:

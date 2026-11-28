@@ -252,7 +252,7 @@ function WorkbenchShell({ project }: { project: ActiveProject }) {
             const Component = panel.component;
             return (
               <PanelErrorBoundary panelTitle={panelChrome[panelId]?.title ?? panelId}>
-                <Component panelId={panelId} config={node.getConfig()} openPanel={openPanel} closeActivePanel={closeActivePanel} announce={announce} />
+                <Component panelId={panelId} config={node.getConfig()} tabNode={node} openPanel={openPanel} closeActivePanel={closeActivePanel} announce={announce} />
               </PanelErrorBoundary>
             );
           }}

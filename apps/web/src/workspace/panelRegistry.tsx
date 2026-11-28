@@ -1,5 +1,5 @@
 import type React from "react";
-import type { IJsonModel, IJsonTabNode } from "flexlayout-react";
+import type { IJsonModel, IJsonTabNode, TabNode } from "flexlayout-react";
 import {
   BookOpenCheck,
   BotMessageSquare,
@@ -52,6 +52,7 @@ export type PanelConfig = Record<string, unknown>;
 export type PanelComponentProps = {
   panelId: PanelId;
   config?: PanelConfig;
+  tabNode?: TabNode;
   openPanel: (id: PanelId, config?: PanelConfig) => void;
   closeActivePanel: () => void;
   announce: (message: string) => void;

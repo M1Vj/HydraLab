@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import copy
+import os
+import tempfile
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -110,16 +113,26 @@ def default_settings() -> dict[str, Any]:
 
 def load_settings(path: Path) -> LoadedSettings:
     path = Path(path)
-    if not path.exists():
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
         data = default_settings()
         save_settings(path, data)
         return LoadedSettings(path=path, data=data)
 
-    with path.open("rb") as fh:
-        data = tomllib.load(fh)
-    validate_settings(data)
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        _atomic_write(path.with_name(f"{path.name}.corrupt-{timestamp}"), raw)
+        data = default_settings()
+        save_settings(path, data)
+        return LoadedSettings(path=path, data=data)
+
     migrated = migrate_settings(copy.deepcopy(data))
     validate_settings(migrated)
+    if migrated != data:
+        save_settings(path, migrated)
     return LoadedSettings(path=path, data=migrated)
 
 
@@ -130,15 +143,30 @@ def save_settings(path: Path, data: dict[str, Any], validate: bool = True) -> No
     if validate:
         payload = migrate_settings(payload)
         validate_settings(payload)
-    path.write_text(tomli_w.dumps(payload))
+    _atomic_write(path, tomli_w.dumps(payload).encode("utf-8"))
+
+
+def _atomic_write(path: Path, payload: bytes) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def migrate_settings(data: dict[str, Any]) -> dict[str, Any]:
     for section, defaults in default_settings().items():
-        data.setdefault(section, copy.deepcopy(defaults))
-    schema = data.setdefault("schema", {})
-    schema.setdefault("version", CURRENT_SETTINGS_VERSION)
-    schema.setdefault("hydralab_version", HYDRALAB_VERSION)
+        data.setdefault(section, defaults)
+    schema = data["schema"]
+    if isinstance(schema, dict):
+        schema.setdefault("version", CURRENT_SETTINGS_VERSION)
+        schema.setdefault("hydralab_version", HYDRALAB_VERSION)
     return data
 
 

@@ -1,4 +1,4 @@
-import type { ExportBundleFormat, ExportOptionsResponse } from "../../lib/api";
+import { API_BASE_URL, type ExportBundleFormat, type ExportOptionsResponse } from "../../lib/api";
 
 export type ExportInclusion = {
   include_chats: boolean;
@@ -26,4 +26,14 @@ export function docxSetupRequired(options: ExportOptionsResponse): boolean {
 
 export function buildProjectZipRequest(selected: string[] | null, inclusion: ExportInclusion) {
   return { selected_files: selected, ...inclusion };
+}
+
+export async function fetchExportFile(endpoint: "citations" | "project-zip", body: object): Promise<Blob> {
+  const response = await fetch(`${API_BASE_URL}/export/${endpoint}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`Export failed (HTTP ${response.status})`);
+  return response.blob();
 }
