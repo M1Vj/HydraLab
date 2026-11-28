@@ -93,6 +93,7 @@ class ManuscriptPackageRequest(BaseModel):
     acknowledge_citation_issues: bool = False
     acknowledged_redaction_item_ids: list[str] = Field(default_factory=list)
     project_id: str = Field(default="default", max_length=200)
+    strict_evidence_lock: bool = False
 
 class ManuscriptSubmissionRequest(BaseModel):
     venue: str = Field(min_length=1, max_length=200)
@@ -379,6 +380,7 @@ class EvidenceCreateRequest(BaseModel):
 class AnnotationCreateRequest(BaseModel):
     page: int = Field(ge=1)
     text: str = Field(default="", max_length=12000)
+    char_offset: int | None = Field(default=None, ge=0)
     quad_points: list[float] = Field(min_length=8, max_length=8)
     type: Literal["highlight", "underline", "note"] = "highlight"
     color: str = Field(default="yellow", max_length=40)

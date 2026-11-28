@@ -964,6 +964,19 @@ export type ManuscriptTable = {
   label?: string;
 };
 
+export type CitationEvidenceBinding = {
+  citation_key: string;
+  source_id: string;
+  annotation_id: string;
+  page: number;
+  char_offset?: number | null;
+  quote_hash: string;
+};
+
+export type CitationEvidenceFinding = CitationEvidenceBinding & {
+  status: "verified" | "drifted" | "missing_annotation";
+};
+
 export type ManuscriptDocumentModel = {
   manuscript_id: string;
   source_dir: string;
@@ -977,6 +990,7 @@ export type ManuscriptDocumentModel = {
   source_files: string[];
   include_paths: string[];
   authorship_ledger: Array<{ section: string; authorship: string }>;
+  evidence?: CitationEvidenceFinding[];
 };
 
 export type ManuscriptValidation = {
@@ -1025,6 +1039,7 @@ export type ManuscriptPackageResponse = {
   outputs: Record<string, ManuscriptPackageOutput>;
   package_dir: string | null;
   manifest_path: string;
+  evidence_appendix_path?: string;
   gate: ManuscriptGateResult | null;
 };
 
@@ -1073,6 +1088,7 @@ export function createManuscriptPackage(
     targets?: Array<"docx" | "latex" | "html" | "pdf">;
     acknowledge_citation_issues?: boolean;
     acknowledged_redaction_item_ids?: string[];
+    strict_evidence_lock?: boolean;
     project_id?: string;
   },
   client: ApiClient = api,

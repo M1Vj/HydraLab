@@ -6,12 +6,27 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from hydra.database.models import ReproducibilityManifest
 
 SCHEMA_VERSION = "reproducibility-manifest.v1"
 HASH_ALGORITHM = "sha256"
+MANUSCRIPT_MANIFEST_NAME = "reproducibility-manifest.json"
+MANUSCRIPT_MANIFEST_SCHEMA = "hydralab.manuscript-reproducibility.v1"
+EVIDENCE_MANIFEST_SCHEMA = "hydralab.manuscript-reproducibility.v2"
+
+
+def canonical_content_hash(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def file_content_hash(path: Path) -> str:
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, HASH_ALGORITHM)
+    return f"sha256:{digest.hexdigest()}"
 
 MANIFEST_REQUIRED_FIELDS: tuple[str, ...] = (
     "id",
@@ -122,8 +137,7 @@ class ReproducibilityManifestDocument:
 
     def stable_content_hash(self) -> str:
         """Hash deterministic content, excluding volatile id/created_at wrapper fields."""
-        raw = json.dumps(self.stable_payload(), sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+        return canonical_content_hash(self.stable_payload())
 
     def to_row(self, manifest_content_hash: str | None = None) -> ReproducibilityManifest:
         return ReproducibilityManifest(

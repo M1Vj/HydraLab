@@ -119,7 +119,9 @@ from hydra.schemas import (
 from hydra.database.models import Annotation, Claim, IngestionJob, Task
 from hydra.database.session import get_session, init_db, async_session_maker
 from hydra.database.repository import Repository
-from hydra.services.annotations import AnnotationIndexer, create_annotation_record, read_sidecar_records, write_sidecar_records
+from hydra.services.annotations import (
+    AnnotationIndexer, compute_quote_hash, create_annotation_record, read_sidecar_records, write_sidecar_records,
+)
 from hydra.services.notes import NoteFileService, recovery_journal_path
 from hydra.services.discovery import (
     DiscoveryCache,
@@ -155,7 +157,7 @@ from hydra.services.writing import (
     list_manuscripts,
     resolve_manuscript_format,
 )
-from hydra.manuscripts import ManuscriptBuildError, ManuscriptPackageService, PackageRequest
+from hydra.manuscripts import EvidenceBindingsError, EvidenceDriftError, ManuscriptBuildError, ManuscriptPackageService, PackageRequest
 from hydra.services.ingestion import IngestionService
 from hydra.services.ingestion.queue import IngestionQueue
 from hydra.services.ingestion.safety import validate_source_file
@@ -212,7 +214,7 @@ from hydra.compute.registry import BackendNotSelectableError, ComputeRegistry
 from hydra.experiments.approval import ExperimentExecutionGate
 from hydra.experiments.logs import RunLogStore
 from hydra.experiments.runner import ExperimentRunner, RunLifecycleError
-from hydra.reproducibility import ReproducibilityBundleBuilder, ManifestVerifier, export_final_report
+from hydra.reproducibility import ReproducibilityBundleBuilder, ManifestVerifier, export_final_report, verify_manuscript_package
 from hydra.autonomy.policy import (
     AutonomyPolicy,
     AutonomyPolicyError,
@@ -2785,6 +2787,8 @@ def create_app() -> FastAPI:
     ) -> dict[str, object]:
         try:
             result = await ManuscriptPackageService(hydra_project_root(), session).preview(manuscript, project_id=project_id)
+        except EvidenceBindingsError as exc:
+            raise HTTPException(status_code=422, detail={"reason": "evidence-bindings-invalid", "message": str(exc)}) from exc
         except ManuscriptBuildError as exc:
             raise HTTPException(status_code=404, detail={"reason": "manuscript-missing", "message": str(exc)}) from exc
         return result.public_dict()
@@ -2804,11 +2808,34 @@ def create_app() -> FastAPI:
                     acknowledge_citation_issues=request.acknowledge_citation_issues,
                     acknowledged_redaction_item_ids=list(request.acknowledged_redaction_item_ids),
                     project_id=request.project_id,
+                    strict_evidence_lock=request.strict_evidence_lock,
                 ),
             )
+        except EvidenceDriftError as exc:
+            raise HTTPException(status_code=409, detail=exc.public_dict()) from exc
+        except EvidenceBindingsError as exc:
+            raise HTTPException(status_code=422, detail={"reason": "evidence-bindings-invalid", "message": str(exc)}) from exc
         except ManuscriptBuildError as exc:
             raise HTTPException(status_code=404, detail={"reason": "manuscript-missing", "message": str(exc)}) from exc
         return result.public_dict()
+
+    @app.get("/api/writing/manuscripts/{manuscript}/packages/{package_id}/verify")
+    async def verify_manuscript_export(
+        manuscript: str, package_id: str, check_current: bool = False,
+    ) -> dict[str, object]:
+        if any(
+            not value or value in {".", ".."} or "/" in value or "\\" in value or "\x00" in value
+            for value in (manuscript, package_id)
+        ):
+            raise HTTPException(status_code=422, detail={"reason": "unsafe-path"})
+        project_root = hydra_project_root()
+        exports = project_root / "outputs" / "manuscripts"
+        package_dir = exports / manuscript / package_id
+        if not package_dir.resolve().is_relative_to(project_root.resolve() / "outputs" / "manuscripts"):
+            raise HTTPException(status_code=422, detail={"reason": "unsafe-path"})
+        if not package_dir.is_dir():
+            raise HTTPException(status_code=404, detail={"reason": "manuscript-package-missing"})
+        return verify_manuscript_package(package_dir, project_root=project_root if check_current else None).public_dict()
 
     @app.post("/api/writing/manuscripts/{manuscript}/submit")
     async def submit_manuscript_package(
@@ -2823,6 +2850,8 @@ def create_app() -> FastAPI:
                 approval_id=request.approval_id,
                 project_id=request.project_id,
             )
+        except EvidenceBindingsError as exc:
+            raise HTTPException(status_code=422, detail={"reason": "evidence-bindings-invalid", "message": str(exc)}) from exc
         except ManuscriptBuildError as exc:
             raise HTTPException(status_code=404, detail={"reason": "manuscript-missing", "message": str(exc)}) from exc
         return result.public_dict()
@@ -3442,10 +3471,13 @@ def create_app() -> FastAPI:
                 select(Annotation).where(Annotation.source_id == source_id).order_by(Annotation.page.asc(), Annotation.created_at.asc())
             )
         ).all()
-        indexer = AnnotationIndexer(session, hydra_project_root())
-        if read_sidecar_records(hydra_project_root(), source_id) and (not annotations or await indexer.sidecar_index_stale(source_id)):
+        project_root = hydra_project_root()
+        indexer = AnnotationIndexer(session, project_root)
+        records = read_sidecar_records(project_root, source_id)
+        if records and (not annotations or await indexer.sidecar_index_stale(source_id)):
             annotations = await indexer.rebuild_from_sidecars(source_id)
-        return {"annotations": [annotation_to_api(row) for row in annotations]}
+        offsets = {record["sidecar_record_id"]: record.get("char_offset") for record in records}
+        return {"annotations": [annotation_to_api(row, char_offset=offsets.get(row.sidecar_record_id)) for row in annotations]}
 
     @app.post("/api/annotations/{source_id}")
     async def create_annotation(source_id: str, request: AnnotationCreateRequest, session: AsyncSession = Depends(get_session)) -> dict[str, object]:
@@ -3455,6 +3487,7 @@ def create_app() -> FastAPI:
             source_id=source_id,
             page=request.page,
             text=request.text,
+            char_offset=request.char_offset,
             quad_points=request.quad_points,
             annotation_type=request.type,
             linked_claim_ids=request.linked_claim_ids,
@@ -3467,7 +3500,10 @@ def create_app() -> FastAPI:
         row = await session.get(Annotation, record["sidecar_record_id"])
         if row is None:
             raise HTTPException(status_code=500, detail="Annotation was written but not indexed")
-        return {"annotation": annotation_to_api(row), "sidecar_record_id": record["sidecar_record_id"]}
+        return {
+            "annotation": annotation_to_api(row, char_offset=request.char_offset),
+            "sidecar_record_id": record["sidecar_record_id"],
+        }
 
     @app.post("/api/annotations/{sidecar_record_id}/claim")
     async def create_annotation_claim(
@@ -4353,8 +4389,8 @@ def sha256_bytes(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def annotation_to_api(annotation: Annotation) -> dict[str, object]:
-    return {
+def annotation_to_api(annotation: Annotation, *, char_offset: int | None = None) -> dict[str, object]:
+    payload = {
         "sidecar_record_id": annotation.sidecar_record_id,
         "source_id": annotation.source_id,
         "page": annotation.page,
@@ -4367,9 +4403,13 @@ def annotation_to_api(annotation: Annotation) -> dict[str, object]:
         "color": annotation.color,
         "rev": annotation.rev,
         "content_hash": annotation.content_hash,
+        "quote_hash": compute_quote_hash(annotation.text),
         "link_state": annotation.link_state,
         "trust_origin": annotation.trust_origin,
     }
+    if char_offset is not None:
+        payload["char_offset"] = char_offset
+    return payload
 
 
 def extract_claim_suggestions(text: str, request: "ClaimDetectRequest") -> list[dict[str, object]]:

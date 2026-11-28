@@ -9,7 +9,7 @@ from .manifest import (
     ManifestValidationError,
 )
 from .redaction import RedactionDecision, ReproducibilityRedactionFilter
-from .verifier import ManifestVerifier, VerificationResult
+from .verifier import ManifestVerifier, VerificationResult, verify_manuscript_package
 
 __all__ = [
     "BundleResult",
@@ -26,4 +26,5 @@ __all__ = [
     "export_final_report",
     "list_evaluation_results",
     "record_evaluation_result",
+    "verify_manuscript_package",
 ]

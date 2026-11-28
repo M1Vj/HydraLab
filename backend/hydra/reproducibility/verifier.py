@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +10,14 @@ from typing import Any
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from hydra.database.models import AgentRun, Citation, ExperimentRun, Source, SourceTombstone
+from hydra.reproducibility.evidence import EVIDENCE_APPENDIX_NAME, EvidenceAppendix, check_binding, check_project_evidence
+from hydra.reproducibility.manifest import (
+    EVIDENCE_MANIFEST_SCHEMA,
+    MANUSCRIPT_MANIFEST_NAME,
+    MANUSCRIPT_MANIFEST_SCHEMA,
+    canonical_content_hash,
+    file_content_hash,
+)
 
 
 @dataclass(frozen=True)
@@ -19,22 +26,44 @@ class VerificationResult:
     hash_mismatches: list[str] = field(default_factory=list)
     dangling_ids: list[str] = field(default_factory=list)
     resolved_soft_deleted_or_merged: list[dict[str, Any]] = field(default_factory=list)
+    evidence: list[dict[str, object]] = field(default_factory=list)
+    current_evidence: list[dict[str, object]] = field(default_factory=list)
 
     def public_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "ok": self.ok,
             "hash_mismatches": list(self.hash_mismatches),
             "dangling_ids": list(self.dangling_ids),
             "resolved_soft_deleted_or_merged": [dict(item) for item in self.resolved_soft_deleted_or_merged],
         }
+        if self.evidence:
+            payload["evidence"] = self.evidence
+        if self.current_evidence:
+            payload["current_evidence"] = self.current_evidence
+        return payload
 
 
 class ManifestVerifier:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession | None = None) -> None:
         self.session = session
 
-    async def verify(self, bundle_path_or_manifest: str | Path | dict[str, Any]) -> VerificationResult:
+    async def verify(
+        self, bundle_path_or_manifest: str | Path | dict[str, Any], *, project_root: Path | None = None,
+    ) -> VerificationResult:
+        if not isinstance(bundle_path_or_manifest, dict):
+            path = Path(bundle_path_or_manifest)
+            manuscript_path = path / MANUSCRIPT_MANIFEST_NAME if path.is_dir() else path
+            if manuscript_path.name == MANUSCRIPT_MANIFEST_NAME and (
+                not path.is_dir()
+                or manuscript_path.exists()
+                or (path / EVIDENCE_APPENDIX_NAME).exists()
+            ):
+                return verify_manuscript_package(manuscript_path, project_root=project_root)
         bundle_dir, manifest = _load_manifest(bundle_path_or_manifest)
+        if manifest.get("schema") in (MANUSCRIPT_MANIFEST_SCHEMA, EVIDENCE_MANIFEST_SCHEMA):
+            return _verify_manuscript_manifest(bundle_dir, manifest, project_root=project_root)
+        if self.session is None:
+            raise ValueError("Experiment bundle verification requires a database session.")
         mismatches = _hash_mismatches(bundle_dir, manifest)
         dangling: list[str] = []
         resolved: list[dict[str, Any]] = []
@@ -76,6 +105,88 @@ class ManifestVerifier:
         return None, None
 
 
+def verify_manuscript_package(path: Path, *, project_root: Path | None = None) -> VerificationResult:
+    """Verify a package's exported snapshot using only files alongside its manifest."""
+    manifest_path = path / MANUSCRIPT_MANIFEST_NAME if path.is_dir() else path
+    if manifest_path.is_symlink():
+        return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+    except (ValueError, OSError):
+        return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
+    return _verify_manuscript_manifest(manifest_path.parent, manifest, project_root=project_root)
+
+
+def _verify_manuscript_manifest(
+    bundle_dir: Path, manifest: Any, *, project_root: Path | None,
+) -> VerificationResult:
+    appendix_path = bundle_dir / EVIDENCE_APPENDIX_NAME
+    if not isinstance(manifest, dict):
+        return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
+    if manifest.get("schema") == MANUSCRIPT_MANIFEST_SCHEMA:
+        if appendix_path.exists() or "evidence_appendix_hash" in manifest or "bundle_hash" in manifest:
+            return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
+        return VerificationResult(ok=True)
+    if manifest.get("schema") != EVIDENCE_MANIFEST_SCHEMA:
+        return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
+
+    bundle_hash = manifest.get("bundle_hash")
+    unsigned_manifest = {key: value for key, value in manifest.items() if key != "bundle_hash"}
+    mismatches = []
+    if bundle_hash != canonical_content_hash(unsigned_manifest):
+        mismatches.append(MANUSCRIPT_MANIFEST_NAME)
+    mismatches.extend(_manuscript_artifact_mismatches(bundle_dir, manifest.get("artifact_hashes")))
+
+    try:
+        if appendix_path.is_symlink():
+            raise ValueError("evidence appendix must be part of the package")
+        appendix = EvidenceAppendix.model_validate_json(appendix_path.read_bytes())
+    except (ValueError, OSError):
+        return VerificationResult(ok=False, hash_mismatches=[*mismatches, EVIDENCE_APPENDIX_NAME])
+
+    findings = [check_binding(entry.binding, entry.annotation) for entry in appendix.citations]
+    citation_keys = manifest.get("citation_keys")
+    if (
+        appendix.manuscript_id != manifest.get("manuscript_id")
+        or appendix.bundle_hash != bundle_hash
+        or canonical_content_hash(appendix.model_dump(exclude={"bundle_hash"})) != manifest.get("evidence_appendix_hash")
+        or findings != appendix.citations
+        or not isinstance(citation_keys, list)
+        or any(finding.binding.citation_key not in citation_keys for finding in findings)
+    ):
+        mismatches.append(EVIDENCE_APPENDIX_NAME)
+
+    current = []
+    if project_root is not None:
+        try:
+            current = check_project_evidence(project_root, [finding.binding for finding in findings])
+        except (ValueError, OSError, RuntimeError):
+            mismatches.append("annotation_sidecars")
+    return VerificationResult(
+        ok=not mismatches and all(finding.status == "verified" for finding in [*findings, *current]),
+        hash_mismatches=mismatches,
+        evidence=[finding.report() for finding in findings],
+        current_evidence=[finding.report() for finding in current],
+    )
+
+
+def _manuscript_artifact_mismatches(bundle_dir: Path, hashes: Any) -> list[str]:
+    if not isinstance(hashes, dict):
+        return [MANUSCRIPT_MANIFEST_NAME]
+    allowed_names = {"manuscript.docx", "manuscript.tex", "manuscript.html", "manuscript.pdf"}
+    mismatches = []
+    for name, expected in hashes.items():
+        if name not in allowed_names:
+            return [MANUSCRIPT_MANIFEST_NAME]
+        path = bundle_dir / name
+        try:
+            if path.is_symlink() or not path.is_file() or file_content_hash(path) != expected:
+                mismatches.append(name)
+        except OSError:
+            mismatches.append(name)
+    return mismatches
+
+
 def _load_manifest(value: str | Path | dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     if isinstance(value, dict):
         return Path("."), value
@@ -91,14 +202,6 @@ def _hash_mismatches(bundle_dir: Path, manifest: dict[str, Any]) -> list[str]:
         relpath = str(artifact.get("path") or "")
         expected = str(artifact.get("content_hash") or "")
         path = bundle_dir / "artifacts" / relpath
-        if not path.exists() or _file_hash(path) != expected:
+        if not path.exists() or file_content_hash(path) != expected:
             mismatches.append(relpath)
     return mismatches
-
-
-def _file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return f"sha256:{digest.hexdigest()}"

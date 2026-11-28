@@ -143,6 +143,56 @@ bun run build                                      # production frontend build
 
 The repository runs a clean CI pipeline on macOS, Linux, and Windows, and carries a large test suite spanning the backend and the web app; the four commands above are the local gate for every change.
 
+### Evidence-locked manuscript packages
+
+Set up an evidence lock by adding `evidence-bindings.json` beside a manuscript's `main.md`.
+Enter a JSON array with an object for each citation and annotation pair:
+
+```json
+[
+  {
+    "citation_key": "attention2017",
+    "source_id": "source-123",
+    "annotation_id": "annotation-456",
+    "page": 3,
+    "char_offset": null,
+    "quote_hash": "<64 lowercase hex characters from the annotation>"
+  }
+]
+```
+
+Use the citation key from `[@attention2017]` and the details returned by
+`GET /api/annotations/{source_id}`. Copy the annotation's `sidecar_record_id` as
+`annotation_id`. Use `null` for annotations without a character offset. Quote
+hashes are SHA-256 of NFC Unicode text with leading and trailing whitespace
+removed and internal whitespace collapsed to single spaces.
+
+The Writing panel's package preview lists the evidence status for each binding.
+Select **Require all bound citations to verify** to block a package if a quote
+or locator has changed, or if an annotation is missing. API callers can set
+`strict_evidence_lock: true` in their package request. The package includes the
+bound quote snapshots in `evidence-appendix.json` alongside
+`reproducibility-manifest.json`; share the full package only with readers
+authorised to see those excerpts.
+
+Verify a copied package offline with HydraLab installed locally:
+
+```python
+from pathlib import Path
+from hydra.reproducibility import verify_manuscript_package
+
+result = verify_manuscript_package(Path("/path/to/copied-package"))
+print(result.public_dict())
+```
+
+The verifier recomputes quote and artifact hashes from the copied files. Pass
+`project_root=Path("/path/to/project")` to compare with current local sidecars as
+well. The local package verification API at
+`GET /api/writing/manuscripts/{manuscript}/packages/{package_id}/verify` offers
+the same comparison with `?check_current=true`. Package hashes detect
+inconsistency. Authenticating a package requires a trusted copy of its bundle
+hash.
+
 ## Privacy & trust
 
 HydraLab treats privacy as an architectural property, not a settings page.

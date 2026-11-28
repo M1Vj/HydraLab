@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from hydra.reproducibility.evidence import EvidenceFinding
 from hydra.services.writing import ManuscriptFormat
 
 
@@ -102,13 +103,14 @@ class ManuscriptDocument:
     references: dict[str, dict[str, Any]]
     source_files: list[str]
     include_paths: list[str] = field(default_factory=list)
+    evidence: list[EvidenceFinding] = field(default_factory=list)
 
     @property
     def authorship_ledger(self) -> list[dict[str, str]]:
         return [{"section": section.title, "authorship": section.authorship} for section in self.sections]
 
     def public_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "manuscript_id": self.manuscript_id,
             "source_dir": self.source_dir,
             "format": self.format.model_dump(),
@@ -122,3 +124,6 @@ class ManuscriptDocument:
             "include_paths": list(self.include_paths),
             "authorship_ledger": self.authorship_ledger,
         }
+        if self.evidence:
+            payload["evidence"] = [finding.report() for finding in self.evidence]
+        return payload

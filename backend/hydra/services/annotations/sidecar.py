@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -12,7 +13,7 @@ from typing import Any
 from hydra.storage.sidecar import SidecarConflictResult, external_edit_forces_reindex, resolve_sidecar_conflict
 
 SIDECAR_SCHEMA_VERSION = 1
-_HASH_EXCLUDED_FIELDS = {"content_hash", "created_at", "updated_at", "rev"}
+_HASH_EXCLUDED_FIELDS = {"content_hash", "created_at", "updated_at", "rev", "quote_hash"}
 _SAFE_SOURCE_ID = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -74,6 +75,12 @@ def compute_record_hash(record: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def compute_quote_hash(text: str) -> str:
+    """Hash NFC text after trimming and collapsing Unicode whitespace."""
+    normalized = " ".join(unicodedata.normalize("NFC", text).split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def _bbox_from_quad_points(quad_points: list[float]) -> dict[str, float]:
     if len(quad_points) != 8:
         raise ValueError("quad_points must contain 8 normalized numbers")
@@ -98,6 +105,7 @@ def create_annotation_record(
     linked_note_ids: list[str] | None = None,
     color: str = "yellow",
     sidecar_record_id: str | None = None,
+    char_offset: int | None = None,
 ) -> dict[str, Any]:
     timestamp = _now_iso()
     record = {
@@ -105,6 +113,7 @@ def create_annotation_record(
         "source_id": source_id,
         "page": page,
         "text": text,
+        "quote_hash": compute_quote_hash(text),
         "quad_points": [float(point) for point in quad_points],
         "bbox": _bbox_from_quad_points(quad_points),
         "type": annotation_type,
@@ -117,6 +126,8 @@ def create_annotation_record(
         "updated_at": timestamp,
         "rev": 1,
     }
+    if char_offset is not None:
+        record["char_offset"] = char_offset
     record["content_hash"] = compute_record_hash(record)
     return record
 
@@ -132,7 +143,7 @@ def _sidecar_payload(source_id: str, records: list[dict[str, Any]]) -> dict[str,
 def write_sidecar_records(project_root: str | Path, source_id: str, records: list[dict[str, Any]]) -> Path:
     path = annotation_sidecar_path(project_root, source_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = _sidecar_payload(source_id, records)
+    payload = _sidecar_payload(source_id, [_with_quote_hash(record) for record in records])
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
     tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp_path.replace(path)
@@ -144,10 +155,19 @@ def read_sidecar_records(project_root: str | Path, source_id: str) -> list[dict[
     if not path.exists():
         return []
     payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"annotation sidecar must be an object: {path}")
     records = payload.get("records", [])
-    if not isinstance(records, list):
-        raise ValueError(f"annotation sidecar records must be a list: {path}")
-    return records
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise ValueError(f"annotation sidecar records must be a list of objects: {path}")
+    return [_with_quote_hash(record) for record in records]
+
+
+def _with_quote_hash(record: dict[str, Any]) -> dict[str, Any]:
+    text = record.get("text")
+    if isinstance(text, str):
+        return {**record, "quote_hash": compute_quote_hash(text)}
+    return record
 
 
 def read_sidecar_payload(path: Path) -> dict[str, Any]:

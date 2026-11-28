@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from hydra.app import create_app
 from hydra.services.annotations.index import AnnotationIndexer
 from hydra.services.annotations.sidecar import (
     annotation_sidecar_path,
+    compute_quote_hash,
     compute_record_hash,
     create_annotation_record,
     external_edit_requires_reindex,
@@ -50,6 +52,21 @@ def test_hl_pdf_03_normalized_quad_points_reproject_after_zoom():
 
     assert at_100 == {"left": 120, "top": 180, "width": 240, "height": 36}
     assert at_175 == {"left": 210, "top": 315, "width": 420, "height": 63}
+
+
+def test_legacy_annotation_quotes_hash_without_changing_record_identity(tmp_path):
+    record = create_annotation_record(source_id="src", page=1, text=" Cafe\u0301\n au\u00a0lait ", quad_points=[0.1] * 8)
+    expected = hashlib.sha256("Café au lait".encode()).hexdigest()
+    assert record.pop("quote_hash") == expected
+    sidecar = annotation_sidecar_path(tmp_path, "src")
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text(json.dumps({"source_id": "src", "records": [record]}), encoding="utf-8")
+    before = sidecar.read_bytes()
+
+    loaded, = read_sidecar_records(tmp_path, "src")
+    assert loaded["quote_hash"] == expected
+    assert compute_record_hash(loaded) == record["content_hash"]
+    assert sidecar.read_bytes() == before
 
 
 @pytest.mark.asyncio
@@ -146,9 +163,10 @@ def test_annotation_list_rebuilds_when_existing_index_is_stale(tmp_path: Path, m
 
     created = client.post(
         "/api/annotations/src-stale",
-        json={"page": 1, "text": "before", "quad_points": [0.1] * 8},
+        json={"page": 1, "char_offset": 0, "text": "before", "quad_points": [0.1] * 8},
     )
     assert created.status_code == 200
+    assert created.json()["annotation"]["quote_hash"] == compute_quote_hash("before")
     sidecar_id = created.json()["sidecar_record_id"]
     records = read_sidecar_records(tmp_path, "src-stale")
     edited = {**records[0], "sidecar_record_id": sidecar_id, "text": "sidecar truth", "rev": 2}
@@ -159,6 +177,8 @@ def test_annotation_list_rebuilds_when_existing_index_is_stale(tmp_path: Path, m
 
     assert listed.status_code == 200
     assert listed.json()["annotations"][0]["text"] == "sidecar truth"
+    assert listed.json()["annotations"][0]["quote_hash"] == compute_quote_hash("sidecar truth")
+    assert listed.json()["annotations"][0]["char_offset"] == 0
 
 
 @pytest.mark.asyncio

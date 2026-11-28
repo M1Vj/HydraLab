@@ -1,6 +1,6 @@
 """Manuscript publishing pipeline."""
 
-from hydra.manuscripts.builder import ManuscriptBuildError, ManuscriptBuilder
+from hydra.manuscripts.builder import EvidenceBindingsError, EvidenceDriftError, ManuscriptBuildError, ManuscriptBuilder
 from hydra.manuscripts.licensing import bundled_export_dependencies
 from hydra.manuscripts.models import (
     CitationValidation,
@@ -17,6 +17,8 @@ from hydra.manuscripts.validation import validate_citations
 
 __all__ = [
     "CitationValidation",
+    "EvidenceBindingsError",
+    "EvidenceDriftError",
     "ManuscriptBuildError",
     "ManuscriptBuilder",
     "ManuscriptDocument",

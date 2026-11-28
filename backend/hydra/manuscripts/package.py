@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
+from uuid import uuid4
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -16,9 +18,11 @@ from hydra.autonomy.audit import AuditLedger
 from hydra.autonomy.checkpoints import CheckpointService
 from hydra.autonomy.gate import ActionGate, GateResult, GovernedAction
 from hydra.database.models import AgentApproval
+from hydra.reproducibility.evidence import EVIDENCE_APPENDIX_NAME
+from hydra.reproducibility.manifest import MANUSCRIPT_MANIFEST_NAME
 from hydra.services.docx import detect_latex_toolchain
 
-from .builder import ManuscriptBuilder
+from .builder import EvidenceBindingsError, ManuscriptBuilder
 from .exporters import ExportedTarget, export_docx, export_html, export_latex, export_pdf, write_manifest
 from .models import CitationValidation, ManuscriptDocument, RedactionReport
 from .redaction import RedactionScanner
@@ -33,6 +37,7 @@ class PackageRequest:
     acknowledged_redaction_item_ids: list[str] = field(default_factory=list)
     project_id: str = "default"
     actor: str = "user"
+    strict_evidence_lock: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,9 +50,10 @@ class PackageResult:
     package_dir: str | None = None
     manifest_path: str = ""
     gate: GateResult | None = None
+    evidence_appendix_path: str | None = None
 
     def public_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "status": self.status,
             "document": self.document.public_dict(),
             "validation": self.validation.public_dict(),
@@ -57,6 +63,9 @@ class PackageResult:
             "manifest_path": self.manifest_path,
             "gate": self.gate.__dict__ if self.gate else None,
         }
+        if self.evidence_appendix_path is not None:
+            payload["evidence_appendix_path"] = self.evidence_appendix_path
+        return payload
 
 
 @dataclass(frozen=True)
@@ -95,7 +104,7 @@ class ManuscriptPackageService:
 
     async def create_package(self, manuscript: str, request: PackageRequest | None = None) -> PackageResult:
         request = request or PackageRequest()
-        document = self.builder.build(manuscript)
+        document = self.builder.build(manuscript, strict_evidence_lock=request.strict_evidence_lock)
         validation = validate_citations(document)
         redaction = RedactionScanner(self.project_root).scan(document)
         if validation.has_issues and not request.acknowledge_citation_issues:
@@ -123,9 +132,21 @@ class ManuscriptPackageService:
             )
 
         package_id = f"{document.manuscript_id}-{int(time.time() * 1000)}"
+        if document.evidence:
+            package_id = f"{package_id}-{uuid4().hex}"
         package_dir = self.project_root / "outputs" / "manuscripts" / document.manuscript_id / package_id
 
         async def apply_package() -> None:
+            nonlocal document, redaction
+            if document.evidence:
+                findings = self.builder.check_evidence(
+                    [finding.binding for finding in document.evidence], strict=request.strict_evidence_lock,
+                )
+                if findings != document.evidence:
+                    document = replace(document, evidence=findings)
+                    redaction = RedactionScanner(self.project_root).scan(document)
+                    if redaction.unresolved(effective_acks):
+                        raise EvidenceBindingsError("The evidence changed during approval and requires redaction review.")
             _create_outputs(document, package_dir, request.targets, self.latex_detector, validation)
 
         gate = await self._gate().govern(
@@ -152,7 +173,7 @@ class ManuscriptPackageService:
             )
 
         outputs = _read_outputs(package_dir)
-        manifest = package_dir / "reproducibility-manifest.json"
+        manifest = package_dir / MANUSCRIPT_MANIFEST_NAME
         stable_manifest = (
             self.project_root
             / "outputs"
@@ -170,6 +191,7 @@ class ManuscriptPackageService:
             outputs=outputs,
             package_dir=str(package_dir),
             manifest_path=str(manifest),
+            evidence_appendix_path=str(package_dir / EVIDENCE_APPENDIX_NAME) if document.evidence else None,
             gate=gate,
         )
 
@@ -261,7 +283,35 @@ def _create_outputs(
     latex_detector,
     validation: CitationValidation,
 ) -> None:
+    if document.evidence:
+        package_dir.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".package-", dir=package_dir.parent) as temp_dir:
+            staged = Path(temp_dir)
+            outputs = _render_outputs(document, staged, targets, latex_detector)
+            write_manifest(document, validation, outputs, staged / MANUSCRIPT_MANIFEST_NAME)
+            final_outputs = {
+                target: replace(
+                    output,
+                    path=str(package_dir / Path(output.path).name) if output.path else None,
+                    download_path=str(package_dir / Path(output.download_path).name) if output.download_path else None,
+                )
+                for target, output in outputs.items()
+            }
+            _write_outputs_index(staged, final_outputs)
+            staged.rename(package_dir)
+        return
     package_dir.mkdir(parents=True, exist_ok=True)
+    outputs = _render_outputs(document, package_dir, targets, latex_detector)
+    _write_outputs_index(package_dir, outputs)
+    write_manifest(document, validation, outputs, package_dir / MANUSCRIPT_MANIFEST_NAME)
+
+
+def _render_outputs(
+    document: ManuscriptDocument,
+    package_dir: Path,
+    targets: list[str],
+    latex_detector,
+) -> dict[str, ExportedTarget]:
     outputs: dict[str, ExportedTarget] = {}
     normalized = [target.lower() for target in targets]
     tex_path = package_dir / "manuscript.tex"
@@ -273,8 +323,7 @@ def _create_outputs(
         outputs["html"] = export_html(document, package_dir / "manuscript.html")
     if "pdf" in normalized:
         outputs["pdf"] = export_pdf(document, tex_path, package_dir / "manuscript.pdf", latex_detector=latex_detector)
-    _write_outputs_index(package_dir, outputs)
-    write_manifest(document, validation, outputs, package_dir / "reproducibility-manifest.json")
+    return outputs
 
 
 def _write_outputs_index(package_dir: Path, outputs: dict[str, ExportedTarget]) -> None:

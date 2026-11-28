@@ -3,12 +3,19 @@ import type { ClaimRecord, EvidenceRecord, ReviewItem, SourceRecord } from "../.
 import {
   citationMissingMetadata,
   claimStatusBadge,
+  evidenceLockBadges,
   evidenceSupportBadge,
   inlineBadgesForSource,
   summarizeCitationEvidence,
 } from "./citationEvidence";
 
 describe("citation/evidence panel logic", () => {
+  test("evidence lock findings distinguish drift from a missing annotation", () => {
+    expect(evidenceLockBadges.verified.label).toBe("Verified");
+    expect(evidenceLockBadges.drifted.label).toBe("Evidence changed");
+    expect(evidenceLockBadges.missing_annotation.label).toBe("Annotation missing");
+  });
+
   test("claim status badge marks unsupported drafts and trashed targets (HL-CITE-13)", () => {
     expect(claimStatusBadge({ status: "draft" }).tone).toBe("warn");
     expect(claimStatusBadge({ status: "supported" }).tone).toBe("ok");
