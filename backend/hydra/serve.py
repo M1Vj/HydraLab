@@ -14,7 +14,8 @@ from hydra.storage.runtime import BackendRuntime, choose_available_port, choose_
 def serve(project_root: Path | None = None, app_data_root_path: Path | None = None) -> int:
     host = choose_bind_host()
     port = choose_available_port(host=host)
-    runtime = BackendRuntime(app_data_root=app_data_root_path or app_data_root(), host=host, port=port)
+    data_root = app_data_root_path.expanduser() if app_data_root_path is not None else app_data_root()
+    runtime = BackendRuntime(app_data_root=data_root, host=host, port=port)
     acquired = runtime.acquire()
     if not acquired.acquired:
         print(
@@ -23,16 +24,26 @@ def serve(project_root: Path | None = None, app_data_root_path: Path | None = No
         )
         return 2
 
-    runtime.write_port_file(project_root=project_root)
-    os.environ["HYDRALAB_RUNTIME_MANAGED"] = "1"
-    os.environ["HYDRALAB_PORT"] = str(port)
+    overrides = {"HYDRALAB_RUNTIME_MANAGED": "1", "HYDRALAB_PORT": str(port)}
+    if app_data_root_path is not None:
+        overrides["HYDRALAB_APP_DATA_ROOT"] = str(data_root)
     if project_root is not None:
-        os.environ["HYDRALAB_PROJECT_ROOT"] = str(project_root)
+        overrides["HYDRALAB_PROJECT_ROOT"] = str(project_root)
+    previous = {key: os.environ.get(key) for key in overrides}
 
     try:
+        runtime.write_port_file(project_root=project_root)
+        os.environ.update(overrides)
         uvicorn.run("hydra.app:app", host=host, port=port, lifespan="on")
     finally:
-        runtime.release()
+        try:
+            runtime.release()
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
     return 0
 
 

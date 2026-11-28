@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Download, FileArchive } from "lucide-react";
-import { api, API_BASE_URL, type ExportOptionsResponse } from "../../lib/api";
+import { api, type ExportOptionsResponse } from "../../lib/api";
 import type { PanelComponentProps } from "../panelRegistry";
 import { EmptyState, FailureState, LoadingState, PanelScaffold } from "./PanelState";
-import { DEFAULT_INCLUSION, docxSetupRequired, type ExportInclusion } from "./exportController";
+import { DEFAULT_INCLUSION, buildProjectZipRequest, docxSetupRequired, fetchExportFile, type ExportInclusion } from "./exportController";
 
 const CATEGORY_LABELS: Record<keyof ExportInclusion, string> = {
   include_chats: "Chats",
@@ -15,6 +15,7 @@ const CATEGORY_LABELS: Record<keyof ExportInclusion, string> = {
 export function ExportPanel({ announce }: PanelComponentProps) {
   const [options, setOptions] = useState<ExportOptionsResponse | null>(null);
   const [error, setError] = useState<Error | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [inclusion, setInclusion] = useState<ExportInclusion>(DEFAULT_INCLUSION);
   const [busy, setBusy] = useState(false);
 
@@ -31,31 +32,26 @@ export function ExportPanel({ announce }: PanelComponentProps) {
     }
   }
 
-  async function exportZip() {
+  async function downloadExport(endpoint: Parameters<typeof fetchExportFile>[0], body: object, filename: string, message: string) {
     setBusy(true);
+    setExportError(null);
     try {
-      const response = await fetch(`${API_BASE_URL}/export/project-zip`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ selected_files: null, ...inclusion }),
-      });
-      const blob = await response.blob();
-      triggerDownload(blob, "hydralab_project.zip");
-      announce("Exported clean project ZIP");
+      triggerDownload(await fetchExportFile(endpoint, body), filename);
+      announce(message);
+    } catch (caught) {
+      setExportError(caught instanceof Error ? caught.message : "Export failed. Try again.");
     } finally {
       setBusy(false);
     }
   }
 
-  async function exportCitations(format: string) {
-    const response = await fetch(`${API_BASE_URL}/export/citations`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ source_ids: [], format }),
-    });
-    const text = await response.text();
-    triggerDownload(new Blob([text]), `citations.${format === "csl" ? "json" : format}`);
-    announce(`Exported citations as ${format}`);
+  function exportZip() {
+    return downloadExport("project-zip", buildProjectZipRequest(null, inclusion), "hydralab_project.zip", "Exported clean project ZIP");
+  }
+
+  function exportCitations(format: string) {
+    const extension = format === "csl" ? "json" : format === "bibtex" ? "bib" : format;
+    return downloadExport("citations", { source_ids: [], format }, `citations.${extension}`, `Exported citations as ${format}`);
   }
 
   if (error) return <FailureState error={error} onRetry={load} />;
@@ -64,6 +60,7 @@ export function ExportPanel({ announce }: PanelComponentProps) {
 
   return (
     <PanelScaffold title="Exports">
+      {exportError && <p className="inspector-error" role="alert">{exportError}</p>}
       <section className="settings-section">
         <header>
           <Download size={15} />
@@ -71,7 +68,7 @@ export function ExportPanel({ announce }: PanelComponentProps) {
         </header>
         <div className="export-format-row">
           {options.citation_formats.map((format) => (
-            <button key={format} onClick={() => void exportCitations(format)}>
+            <button key={format} disabled={busy} onClick={() => void exportCitations(format)}>
               {format.toUpperCase()}
             </button>
           ))}

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from keyring.errors import KeyringError
+
 from hydra.settings.toml_config import default_settings, load_settings, save_settings
 
 
@@ -11,6 +13,10 @@ class SecretStore(Protocol):
     def set_password(self, service: str, username: str, password: str) -> None: ...
     def get_password(self, service: str, username: str) -> str | None: ...
     def delete_password(self, service: str, username: str) -> None: ...
+
+
+class SecretStoreError(RuntimeError):
+    """The secret store could not complete a requested change."""
 
 
 class KeyringSecretStore:
@@ -21,13 +27,22 @@ class KeyringSecretStore:
         self.service_prefix = service_prefix
 
     def set_password(self, service: str, username: str, password: str) -> None:
-        self._keyring.set_password(f"{self.service_prefix}:{service}", username, password)
+        try:
+            self._keyring.set_password(f"{self.service_prefix}:{service}", username, password)
+        except KeyringError:
+            raise SecretStoreError("System keyring could not store the secret.") from None
 
     def get_password(self, service: str, username: str) -> str | None:
-        return self._keyring.get_password(f"{self.service_prefix}:{service}", username)
+        try:
+            return self._keyring.get_password(f"{self.service_prefix}:{service}", username)
+        except KeyringError:
+            return None
 
     def delete_password(self, service: str, username: str) -> None:
-        self._keyring.delete_password(f"{self.service_prefix}:{service}", username)
+        try:
+            self._keyring.delete_password(f"{self.service_prefix}:{service}", username)
+        except KeyringError:
+            raise SecretStoreError("System keyring could not delete the secret.") from None
 
 
 @dataclass

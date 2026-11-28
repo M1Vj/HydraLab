@@ -56,6 +56,7 @@ from hydra.services.citations import (
     find_duplicates,
     ris_to_csl_json,
 )
+from hydra.services.export.citations import serialize_citations
 
 
 _SECRET_KEY_NAMES = ("api_key", "token", "secret", "password", "apikey")
@@ -2157,32 +2158,11 @@ class Repository:
         source_ids: Optional[list[str]] = None,
         project_id: Optional[str] = None,
     ) -> str:
-        fmt = fmt.lower()
         sources = await self.list_sources(project_id=project_id)
         if source_ids is not None:
             wanted = set(source_ids)
             sources = [s for s in sources if s["id"] in wanted]
-        items = []
-        for source in sources:
-            csl = source.get("csl_json")
-            if isinstance(csl, dict) and csl:
-                items.append(csl)
-            else:
-                items.append(
-                    {
-                        "id": source["id"],
-                        "type": source.get("source_type") or "article-journal",
-                        "title": source.get("title"),
-                        "author": [{"family": a.strip()} for a in str(source.get("authors") or "").split(";") if a.strip()],
-                    }
-                )
-        if fmt in {"bibtex", "bib"}:
-            return csl_json_to_bibtex(items)
-        if fmt == "ris":
-            return csl_json_to_ris(items)
-        if fmt in {"csl-json", "csl_json", "csljson", "json"}:
-            return json.dumps(items, sort_keys=True, indent=2)
-        raise CitationParseError(f"Unsupported export format: {fmt}")
+        return serialize_citations(sources, fmt)
 
     # --- Deterministic key dedupe (HL-CITE-03) ------------------------------
     async def dedupe_by_citation_key(self, project_id: Optional[str] = None) -> list[dict[str, Any]]:

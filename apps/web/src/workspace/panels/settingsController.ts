@@ -1,3 +1,4 @@
+import { Actions, type Action, type TabNode } from "flexlayout-react";
 import {
   api,
   type ApiClient,
@@ -27,7 +28,29 @@ export function looksLikeRawSecret(value: string): boolean {
 
 /** A secret is considered stored when the backend resolved a keychain/env reference for it. */
 export function providerSecretStored(provider: Pick<ProviderSetting, "secret_ref" | "auth_status" | "resolved">): boolean {
-  return Boolean(provider.resolved || (provider.secret_ref && provider.secret_ref.length > 0) || provider.auth_status === "ready");
+  return provider.resolved ?? Boolean(provider.secret_ref || provider.auth_status === "ready");
+}
+
+export function subscribeToSettingsTabHidden(tab: TabNode, onHidden: () => void): () => void {
+  const model = tab.getModel();
+
+  function isVisible() {
+    if (model.getNodeById(tab.getId()) !== tab || !tab.isSelected()) return false;
+    const maximized = model.getMaximizedTabset(tab.getLayoutId());
+    return !maximized || maximized === tab.getParent();
+  }
+
+  let visible = isVisible();
+  const onChange = (action: Action) => {
+    const wasVisible = visible;
+    visible = isVisible();
+    const selectedAnotherTab = action.type === Actions.SELECT_TAB && action.data.tabNode !== tab.getId();
+    const activatedAnotherTabset = action.type === Actions.SET_ACTIVE_TABSET &&
+      model.getActiveTabset(tab.getLayoutId()) !== tab.getParent();
+    if (wasVisible && (!visible || selectedAnotherTab || activatedAnotherTabset)) onHidden();
+  };
+  model.addChangeListener(onChange);
+  return () => model.removeChangeListener(onChange);
 }
 
 /** Write-only: sends the raw secret to the keychain-only endpoint and returns the stored reference. */

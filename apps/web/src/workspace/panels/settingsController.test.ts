@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { Actions, Model, TabNode } from "flexlayout-react";
 
 import { createApiClient, HydraApiError } from "../../lib/api";
+import { defaultWorkbenchLayout, tabStableKey } from "../panelRegistry";
 import {
   authenticateCollaborator,
   booleanPreference,
@@ -13,6 +15,7 @@ import {
   saveProviderModel,
   saveProviderSecret,
   saveWorkspacePreferences,
+  subscribeToSettingsTabHidden,
 } from "./settingsController";
 
 const originalFetch = globalThis.fetch;
@@ -35,8 +38,9 @@ describe("secret status helpers", () => {
 
   test("providerSecretStored reflects resolved references", () => {
     expect(providerSecretStored({ secret_ref: "keychain:hydralab/openai", resolved: true, auth_status: undefined })).toBe(true);
+    expect(providerSecretStored({ secret_ref: "keychain:hydralab/openai", resolved: false, auth_status: undefined })).toBe(false);
     expect(providerSecretStored({ secret_ref: null, resolved: false, auth_status: undefined })).toBe(false);
-    expect(providerSecretStored({ secret_ref: null, resolved: false, auth_status: "ready" })).toBe(true);
+    expect(providerSecretStored({ secret_ref: null, resolved: undefined, auth_status: "ready" })).toBe(true);
   });
 
   test("booleanPreference parses stored string flags", () => {
@@ -44,6 +48,47 @@ describe("secret status helpers", () => {
     expect(booleanPreference({ restoreOnLaunch: "false" }, "restoreOnLaunch")).toBe(false);
     expect(booleanPreference(undefined, "restoreOnLaunch", true)).toBe(true);
   });
+});
+
+test("clears secret drafts when the Settings tab hides and detaches when it unmounts", () => {
+  // FlexLayout creates tab elements during construction, even for model-only tests.
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  let model: Model;
+  try {
+    Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => ({}) } });
+    model = Model.fromJson(defaultWorkbenchLayout());
+  } finally {
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+  const settingsId = tabStableKey("settings");
+  const exportsId = tabStableKey("exports");
+  const settings = model.getNodeById(settingsId);
+  if (!(settings instanceof TabNode)) throw new Error("Settings tab missing");
+  model.doAction(Actions.selectTab(settingsId));
+  let draft = "typed value";
+  const unsubscribe = subscribeToSettingsTabHidden(settings, () => { draft = ""; });
+
+  model.doAction(Actions.selectTab(settingsId));
+  expect(draft).toBe("typed value");
+  model.doAction(Actions.selectTab(tabStableKey("explorer")));
+  expect(draft).toBe("");
+
+  model.doAction(Actions.selectTab(settingsId));
+  draft = "before switching tabs";
+  model.doAction(Actions.selectTab(exportsId));
+  expect(draft).toBe("");
+
+  model.doAction(Actions.selectTab(settingsId));
+  draft = "typed again";
+  model.doAction(Actions.maximizeToggle("center_main"));
+  expect(draft).toBe("");
+
+  model.doAction(Actions.maximizeToggle("center_main"));
+  unsubscribe();
+  draft = "detached callback";
+  model.doAction(Actions.selectTab(exportsId));
+  expect(draft).toBe("detached callback");
 });
 
 describe("settings secret-write flow", () => {

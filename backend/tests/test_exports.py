@@ -3,13 +3,16 @@
 Covers @HL-EXPORT-01..06.
 """
 import io
+import json
 import sqlite3
 import zipfile
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hydra.app import create_app
+from hydra.services.citations import bibtex_to_csl_json, ris_to_csl_json
 from hydra.services.export import (
     build_project_zip,
     export_options,
@@ -45,8 +48,6 @@ def test_hl_export_01_bibtex_includes_title_and_doi():
 
 
 def test_hl_export_01_csl_and_ris_are_valid():
-    import json
-
     csl = json.loads(to_csl_json([_ATTENTION]))
     assert csl[0]["title"] == "Attention Is All You Need"
     assert csl[0]["DOI"] == "10.48550/arXiv.1706.03762"
@@ -57,6 +58,68 @@ def test_hl_export_01_csl_and_ris_are_valid():
     assert "TI  - Attention Is All You Need" in ris
     assert "DO  - 10.48550/arXiv.1706.03762" in ris
     assert ris.strip().endswith("ER  -")
+
+
+@pytest.mark.parametrize(("fmt", "parse"), [("csl", json.loads), ("bibtex", bibtex_to_csl_json), ("ris", ris_to_csl_json)])
+def test_export_panel_round_trip_preserves_distinct_sources_and_metadata(tmp_path, monkeypatch, fmt, parse):
+    client = _client(tmp_path, monkeypatch)
+    bibtex = """@article{first,
+  title = {Shared topic, first paper},
+  author = {Doe, Jane and Smith, John},
+  year = {2024}, journal = {Journal of Examples}, volume = {15}, number = {2},
+  pages = {101-119}, abstract = {Two examples.}, doi = {10.1234/example.1},
+  url = {https://example.org/first}
+}
+"""
+    first = client.post("/api/sources/import", json={"format": "bibtex", "content": bibtex})
+    assert first.status_code == 200
+    original = first.json()["imported"][0]["csl_json"]
+    other = {**original, "title": "Shared topic with } a stray brace", "DOI": "10.1234/example.2", "URL": "https://example.org/second"}
+    second = client.post("/api/sources/import", json={"format": "csl-json", "content": json.dumps([other])})
+    assert second.status_code == 200
+
+    exported = client.post("/api/export/citations", json={"format": fmt, "source_ids": []})
+    assert exported.status_code == 200
+    exported_items = parse(exported.text)
+    assert len({item["id"] for item in exported_items}) == 2
+    if fmt == "bibtex":
+        assert all(item["id"].startswith("doe2024shared") for item in exported_items)
+    assert all(item["id"] for item in exported_items)
+
+    reimported = client.post("/api/sources/import", json={"format": "csl-json" if fmt == "csl" else fmt, "content": exported.text})
+    assert reimported.status_code == 200
+    records = {row["doi"]: row["csl_json"] for row in reimported.json()["imported"]}
+    assert len(records) == 2
+    for expected in (original, other):
+        actual = records[expected["DOI"]]
+        for field in ("title", "author", "issued", "container-title", "volume", "issue", "page", "abstract", "DOI", "URL"):
+            assert actual[field] == expected[field], field
+        assert actual["author"] == [{"family": "Doe", "given": "Jane"}, {"family": "Smith", "given": "John"}]
+
+    selected = client.post("/api/export/citations", json={"format": fmt, "source_ids": [original["id"]]})
+    assert [item["DOI"] for item in parse(selected.text)] == [original["DOI"]]
+
+
+def test_legacy_source_export_parses_names_and_keeps_available_metadata():
+    legacy = {
+        **_ATTENTION,
+        "authors": "Doe, Jane and Smith, John; Marie Curie",
+        "venue": "Journal of Examples",
+        "volume": "3",
+        "number": "2",
+        "pages": "101-119",
+        "abstract": "An example.",
+    }
+
+    item = json.loads(to_csl_json([legacy]))[0]
+
+    assert item["author"] == [
+        {"family": "Doe", "given": "Jane"},
+        {"family": "Smith", "given": "John"},
+        {"family": "Curie", "given": "Marie"},
+    ]
+    for field, source_field in (("container-title", "venue"), ("volume", "volume"), ("issue", "number"), ("page", "pages"), ("abstract", "abstract"), ("DOI", "doi"), ("URL", "url")):
+        assert item[field] == legacy[source_field]
 
 
 # @HL-EXPORT-02 -------------------------------------------------------------

@@ -21,6 +21,8 @@ from hydra.services.citations import (
     bibtex_to_csl_json,
     citation_key,
     csl_json_to_bibtex,
+    csl_json_to_ris,
+    ris_to_csl_json,
 )
 
 
@@ -316,7 +318,17 @@ def test_bibtex_export_sanitizes_stray_braces_stays_parseable():
             }
         ]
     )
-    assert "{" not in exported.split("title = ", 1)[1].split("\n", 1)[0].strip("{},")
     reparsed = bibtex_to_csl_json(exported)
     assert reparsed[0]["id"] == "k1"
-    assert "brace" in reparsed[0]["title"]
+    assert reparsed[0]["title"] == "A } brace { problem"
+
+
+@pytest.mark.parametrize("page", ["101--119", "101-119", "101–119", "101"])
+def test_ris_page_range_roundtrip(page):
+    exported = csl_json_to_ris([{"id": "k1", "type": "article-journal", "title": "Example", "page": page}])
+    assert "SP  - 101" in exported.splitlines()
+    if page == "101":
+        assert not any(line.startswith("EP  - ") for line in exported.splitlines())
+    else:
+        assert "EP  - 119" in exported.splitlines()
+    assert ris_to_csl_json(exported)[0]["page"] == ("101" if page == "101" else "101-119")

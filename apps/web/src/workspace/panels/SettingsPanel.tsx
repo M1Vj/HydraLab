@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Ban, History, KeyRound, Save, ShieldCheck, UserPlus, Wifi } from "lucide-react";
 import type { CollaborationPermission, CollaborationSettings, CollaboratorRecord, SettingsResponse } from "../../lib/api";
 import { HydraApiError } from "../../lib/api";
 import { useWorkspaceData } from "../data";
+import type { PanelComponentProps } from "../panelRegistry";
 import { FailureState, LoadingState, PanelScaffold } from "./PanelState";
 import {
   authenticateCollaborator,
@@ -19,6 +20,7 @@ import {
   saveProviderModel,
   saveProviderSecret,
   saveWorkspacePreferences,
+  subscribeToSettingsTabHidden,
 } from "./settingsController";
 import { AgentAccessModeControl, MemoryContextSurface, SkillsSection } from "./AssistantSettings";
 import { McpSettingsSection } from "./McpSettings";
@@ -35,7 +37,7 @@ const AUTOMATION_TOGGLES: Array<{ key: string; label: string; fallback: boolean 
   { key: "auto_checkpoint", label: "Auto-checkpoint Git before risky actions", fallback: false },
 ];
 
-export function SettingsPanel() {
+export function SettingsPanel({ tabNode }: Pick<PanelComponentProps, "tabNode">) {
   const { settings } = useWorkspaceData();
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
@@ -54,6 +56,10 @@ export function SettingsPanel() {
   const [collabBusy, setCollabBusy] = useState<string | null>(null);
   const [collabError, setCollabError] = useState("");
   const [selfEvoAudit, setSelfEvoAudit] = useState<SelfEvolutionAuditEntry[]>([]);
+
+  useLayoutEffect(() => {
+    if (tabNode) return subscribeToSettingsTabHidden(tabNode, () => setSecretDrafts({}));
+  }, [tabNode]);
 
   useEffect(() => {
     void loadCollaboration(projectId);

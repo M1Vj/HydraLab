@@ -1,6 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { ExportOptionsResponse } from "../../lib/api";
-import { DEFAULT_INCLUSION, buildProjectZipRequest, docxSetupRequired, docxSlot } from "./exportController";
+import { DEFAULT_INCLUSION, buildProjectZipRequest, docxSetupRequired, docxSlot, fetchExportFile } from "./exportController";
+
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
 
 const options: ExportOptionsResponse = {
   citation_formats: ["bibtex", "csl", "ris"],
@@ -33,5 +39,27 @@ describe("project zip request (HL-EXPORT-02/04)", () => {
     const req = buildProjectZipRequest(null, { ...DEFAULT_INCLUSION, include_chats: true });
     expect(req.include_chats).toBe(true);
     expect(req.selected_files).toBeNull();
+  });
+});
+
+describe("export requests", () => {
+  test("rejects an error response before reading a download blob", async () => {
+    const response = new Response('{"detail":"Invalid format"}', { status: 422 });
+    globalThis.fetch = async () => response;
+
+    await expect(fetchExportFile("citations", { format: "bibtex" })).rejects.toThrow("Export failed (HTTP 422)");
+    expect(response.bodyUsed).toBe(false);
+  });
+
+  test("returns the bytes from a successful export", async () => {
+    globalThis.fetch = async (input, init) => {
+      expect(String(input)).toEndWith("/api/export/citations");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ format: "csl" });
+      return new Response('[{"id":"example"}]');
+    };
+
+    const blob = await fetchExportFile("citations", { format: "csl" });
+    expect(await blob.text()).toBe('[{"id":"example"}]');
   });
 });
