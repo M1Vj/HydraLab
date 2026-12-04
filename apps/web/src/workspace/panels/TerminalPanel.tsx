@@ -47,8 +47,8 @@ export function TerminalPanel({ announce }: PanelComponentProps) {
     termRef.current?.writeln(line);
   }
 
-  async function runCommand(approve = false) {
-    const trimmed = command.trim();
+  async function runCommand(approve = false, overrideCommand?: string) {
+    const trimmed = (overrideCommand ?? command).trim();
     if (!trimmed) return;
     if (allowlist && classifyConsoleCommand(trimmed, allowlist) === "rejected") {
       print(`$ ${trimmed}`);
@@ -97,13 +97,18 @@ export function TerminalPanel({ announce }: PanelComponentProps) {
         <TerminalSquare size={14} aria-hidden />
         <input
           value={command}
-          onChange={(event) => setCommand(event.target.value)}
+          onChange={(event) => {
+            setCommand(event.target.value);
+            if (pendingApproval && event.target.value.trim() !== pendingApproval) {
+              setPendingApproval(null);
+            }
+          }}
           placeholder="git status | typecheck | lint | test | build"
           aria-label="Safe command console input"
         />
         <button type="submit">Run</button>
         {pendingApproval && (
-          <button type="button" onClick={() => void runCommand(true)}>
+          <button type="button" onClick={() => void runCommand(true, pendingApproval)}>
             Approve &amp; run {pendingApproval}
           </button>
         )}

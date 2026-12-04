@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ruamel.yaml import YAML
+from ruamel.yaml import YAML, YAMLError
 
 _yaml = YAML(typ="safe")
 
@@ -85,7 +85,10 @@ def parse_skill_file(text: str) -> tuple[dict[str, Any], str]:
     parts = text.split("---", 2)
     if len(parts) < 3:
         return {}, text
-    front_matter = _yaml.load(io.StringIO(parts[1])) or {}
+    try:
+        front_matter = _yaml.load(io.StringIO(parts[1])) or {}
+    except YAMLError as exc:
+        return {"__yaml_error__": str(exc)}, parts[2]
     body = parts[2]
     if not isinstance(front_matter, dict):
         front_matter = {}
@@ -94,6 +97,8 @@ def parse_skill_file(text: str) -> tuple[dict[str, Any], str]:
 
 def validate_skill(front_matter: dict[str, Any], body: str, *, expected_scope: str | None = None) -> str | None:
     """Return a disable reason if invalid, else None."""
+    if "__yaml_error__" in front_matter:
+        return f"invalid YAML front matter: {front_matter['__yaml_error__']}"
     missing_fields = [key for key in REQUIRED_FRONT_MATTER if key not in front_matter]
     if missing_fields:
         return f"missing required front matter: {', '.join(missing_fields)}"
@@ -102,31 +107,50 @@ def validate_skill(front_matter: dict[str, Any], body: str, *, expected_scope: s
         return f"invalid scope: {scope}"
     if expected_scope and scope != expected_scope:
         return f"scope mismatch: declared {scope} in {expected_scope} folder"
+    for list_field in ("tags", "allowed_capabilities"):
+        val = front_matter.get(list_field)
+        if val is not None and not isinstance(val, list):
+            return f"invalid {list_field}: expected a list"
     missing_sections = [section for section in REQUIRED_BODY_SECTIONS if section not in body]
     if missing_sections:
         return f"missing required section: {missing_sections[0]}"
     return None
 
 
+def _safe_str_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return []
+
+
 def _skill_from_text(
-    text: str, path: Path, expected_scope: str, *, fallback_stem: str | None = None, edited: bool = False
+    text: str,
+    path: Path,
+    expected_scope: str,
+    *,
+    fallback_stem: str | None = None,
+    edited: bool = False,
+    anchor_id: str | None = None,
 ) -> LoadedSkill:
     front_matter, body = parse_skill_file(text)
     reason = validate_skill(front_matter, body, expected_scope=expected_scope)
-    skill_id = str(front_matter.get("id") or fallback_stem or path.stem)
+    declared_id = str(front_matter.get("id") or "").strip()
+    if anchor_id and declared_id != anchor_id and reason is None:
+        reason = f"skill id mismatch: expected {anchor_id}, got {declared_id or '<empty>'}"
+    skill_id = anchor_id or declared_id or fallback_stem or path.stem
     enabled_default = bool(front_matter.get("enabled_by_default", False))
     return LoadedSkill(
         id=skill_id,
         name=str(front_matter.get("name") or skill_id),
-        scope=str(front_matter.get("scope") or expected_scope),
+        scope=expected_scope,
         path=str(path),
         enabled=reason is None and enabled_default,
         risk_level=str(front_matter.get("risk_level") or "unknown"),
         requires_approval=bool(front_matter.get("requires_approval", True)),
         description=str(front_matter.get("description") or ""),
         version=str(front_matter.get("version") or ""),
-        tags=list(front_matter.get("tags") or []),
-        allowed_capabilities=list(front_matter.get("allowed_capabilities") or []),
+        tags=_safe_str_list(front_matter.get("tags")),
+        allowed_capabilities=_safe_str_list(front_matter.get("allowed_capabilities")),
         enabled_by_default=enabled_default,
         disabled_reason=reason,
         front_matter=front_matter,
@@ -218,9 +242,14 @@ def load_skill_registry(
                 continue
             skill = _skill_from_file(path, scope)
             entry = state.get(skill.id)
-            if entry and entry.get("text"):
+            if entry and "text" in entry and entry["text"] is not None:
                 skill = _skill_from_text(
-                    str(entry["text"]), path, scope, fallback_stem=skill.id, edited=True
+                    str(entry["text"]),
+                    path,
+                    scope,
+                    fallback_stem=skill.id,
+                    edited=True,
+                    anchor_id=skill.id,
                 )
             if entry:
                 skill = _apply_state(skill, entry)
@@ -250,10 +279,19 @@ def set_skill_enabled(state_dir: Path, skill: LoadedSkill, enabled: bool) -> Non
     save_skill_state(state_dir, state)
 
 
-def edit_skill_text(state_dir: Path, skill_id: str, text: str) -> str | None:
+def edit_skill_text(
+    state_dir: Path,
+    skill_id: str,
+    text: str,
+    *,
+    expected_scope: str | None = None,
+) -> str | None:
     """Persist an edited skill body/front matter. Returns a validation error or None."""
     front_matter, body = parse_skill_file(text)
-    reason = validate_skill(front_matter, body)
+    reason = validate_skill(front_matter, body, expected_scope=expected_scope)
+    declared_id = str(front_matter.get("id") or "").strip()
+    if reason is None and declared_id != skill_id:
+        reason = f"skill id mismatch: expected {skill_id}, got {declared_id or '<empty>'}"
     state = load_skill_state(state_dir)
     entry = state.setdefault(skill_id, {})
     entry["text"] = text

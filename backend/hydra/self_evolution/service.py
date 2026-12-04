@@ -19,6 +19,7 @@ Hard invariants enforced here:
 
 from __future__ import annotations
 
+import difflib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,7 +151,9 @@ class SelfEvolutionService:
         rows: list[SelfEvolutionChange] = []
         for change in changes:
             category = change.normalized_category()
-            risk_class, risk_reason = classify_diff(category, change.target_path, change.unified_diff)
+            risk_class, risk_reason = self._classify_proposal(
+                category, change.target_path, change.unified_diff, change.new_content
+            )
             trust_level = stamp_trust_level(change.origin_trust, change.justification_trust)
             review_inbox = risk_class == REVIEW_REQUIRED or is_untrusted(trust_level)
             row = SelfEvolutionChange(
@@ -222,7 +225,15 @@ class SelfEvolutionService:
             )
 
         # Protected-field gate: review_required never auto-applies, even Full Access.
-        if row.risk_class == REVIEW_REQUIRED:
+        # Re-classify against current disk state and row.new_content before writing
+        # so a spoofed unified_diff or concurrent file change cannot bypass review.
+        live_risk_class, live_risk_reason = self._classify_proposal(
+            row.category, row.target_path, row.unified_diff, row.new_content
+        )
+        if row.risk_class == REVIEW_REQUIRED or live_risk_class == REVIEW_REQUIRED:
+            row.risk_class = REVIEW_REQUIRED
+            if live_risk_class == REVIEW_REQUIRED:
+                row.risk_reason = live_risk_reason
             row.review_inbox = True
             await self._touch(row)
             raise SelfEvolutionError(
@@ -287,8 +298,77 @@ class SelfEvolutionService:
             raise SelfEvolutionError(f"change {change_id} not found")
         return row
 
+    def _has_unsafe_path_syntax(self, target_path: str) -> bool:
+        """True if target_path is absolute or contains parent-traversal (`..`) segments."""
+        normalized = str(target_path or "").replace("\\", "/").strip()
+        if not normalized or normalized.startswith("/"):
+            return True
+        parsed = Path(normalized)
+        if parsed.is_absolute() or parsed.drive:
+            return True
+        return ".." in parsed.parts
+
+    def _contains_symlink(self, root: Path, target_path: str) -> bool:
+        """True if target_path has unsafe traversal syntax or traverses/points to a symlink."""
+        if self._has_unsafe_path_syntax(target_path):
+            return True
+        normalized = str(target_path).replace("\\", "/")
+        raw = root / normalized
+        current = root
+        for part in Path(normalized).parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+        return raw.is_symlink()
+
+    def _classify_proposal(
+        self, category: str, target_path: str, unified_diff: str, new_content: str
+    ) -> tuple[str, str]:
+        """Classify both caller-supplied unified_diff and actual disk->new_content diff."""
+        risk_class, risk_reason = classify_diff(category, target_path, unified_diff)
+        if risk_class == REVIEW_REQUIRED:
+            return risk_class, risk_reason
+        root = self.project_root.resolve()
+        if self._contains_symlink(root, target_path):
+            return REVIEW_REQUIRED, "target path traverses or points to a symlink"
+        existing = ""
+        resolved_target_path = target_path
+        try:
+            candidate = (root / target_path).resolve()
+            if candidate != root and not candidate.is_relative_to(root):
+                return REVIEW_REQUIRED, "target path escapes project root"
+            resolved_target_path = candidate.relative_to(root).as_posix() if candidate != root else candidate.name
+            resolved_risk, resolved_reason = classify_diff(category, resolved_target_path, unified_diff)
+            if resolved_risk == REVIEW_REQUIRED:
+                return resolved_risk, resolved_reason
+            if candidate.is_file():
+                existing = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            existing = ""
+        existing_lines = existing.splitlines(keepends=True)
+        new_lines = (new_content or "").splitlines(keepends=True)
+        # Full-file context prevents YAML block headers (e.g. allowed_capabilities:)
+        # from falling outside a 3-line diff hunk on longer lists.
+        full_context = max(len(existing_lines), len(new_lines), 3)
+        computed_diff = "".join(
+            difflib.unified_diff(
+                existing_lines,
+                new_lines,
+                fromfile=f"a/{resolved_target_path}",
+                tofile=f"b/{resolved_target_path}",
+                n=full_context,
+            )
+        )
+        if computed_diff:
+            computed_risk, computed_reason = classify_diff(category, resolved_target_path, computed_diff)
+            if computed_risk == REVIEW_REQUIRED:
+                return computed_risk, computed_reason
+        return risk_class, risk_reason
+
     def _write_target(self, row: SelfEvolutionChange) -> None:
         root = self.project_root.resolve()
+        if self._contains_symlink(root, row.target_path):
+            raise SelfEvolutionError("target path traverses or points to a symlink; refusing to write")
         target = (root / row.target_path).resolve()
         # is_relative_to (not str.startswith) so a sibling dir sharing the root's
         # name prefix (e.g. ``../Hydra-evil/payload.py``) cannot escape — this is

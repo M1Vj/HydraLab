@@ -147,9 +147,12 @@ class BrowserAutomationPolicy:
 
     def _hard_blocked(self, context: BrowserAutomationContext) -> bool:
         parsed = urlparse(context.url)
+        scheme = parsed.scheme.lower()
         return any(
             (
-                parsed.scheme in INTERNAL_SCHEMES,
+                scheme in INTERNAL_SCHEMES,
+                scheme not in {"http", "https"},
+                not parsed.netloc,
                 context.incognito,
                 context.private,
                 context.has_password_field,

@@ -50,4 +50,24 @@ describe("PDF annotation helpers", () => {
     // A selection entirely to the left of the page does not overlap it.
     expect(pageRectFromSelection({ left: 0, top: 250, width: 50, height: 40 }, canvas, 2)).toBeNull();
   });
+
+  test("listAnnotations routes through shared /api client instead of failing in dev mode", async () => {
+    const originalFetch = globalThis.fetch;
+    let calledUrl = "";
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calledUrl = String(input);
+      return new Response(JSON.stringify({ annotations: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    try {
+      const { listAnnotations } = await import("./store");
+      const items = await listAnnotations("src/1");
+      expect(items).toEqual([]);
+      expect(calledUrl).toBe("/api/annotations/src%2F1");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

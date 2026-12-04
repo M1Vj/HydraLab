@@ -772,41 +772,101 @@ export function createApiClient(baseUrl = API_BASE_URL, timeoutMs = DEFAULT_TIME
     patch: (path, body, init) => request("PATCH", path, body, init),
     delete: (path, init) => request("DELETE", path, undefined, init),
     stream: async (path, body, onEvent, init) => {
-      const response = await fetch(resolvePath(baseUrl, path), {
-        ...init,
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "text/event-stream", ...init?.headers },
-        body: JSON.stringify(body),
-      });
+      let response: Response;
+      try {
+        response = await fetch(resolvePath(baseUrl, path), {
+          ...init,
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "text/event-stream", ...init?.headers },
+          body: JSON.stringify(body),
+        });
+      } catch (error) {
+        if (error instanceof HydraApiError) throw error;
+        throw new HydraApiError({
+          kind: "network",
+          message:
+            (error instanceof DOMException || error instanceof Error) && error.name === "AbortError"
+              ? "Stream aborted"
+              : "HydraLab backend is unavailable",
+        });
+      }
       if (!response.ok) throw new HydraApiError(await normalizeHttpError(response));
       if (!response.body) return;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const chunks = buffer.split("\n\n");
-        buffer = chunks.pop() ?? "";
-        for (const chunk of chunks) {
-          const dataLine = chunk.split("\n").find((line) => line.startsWith("data:"));
-          if (!dataLine) continue;
-          onEvent(JSON.parse(dataLine.slice(5).trim()));
+      const emitChunk = (chunk: string) => {
+        const dataLines = chunk
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim());
+        if (dataLines.length === 0) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(dataLines.join("\n"));
+        } catch {
+          throw new HydraApiError({ kind: "http", status: response.status, message: "Malformed SSE event payload" });
         }
+        onEvent(parsed);
+      };
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const chunks = buffer.split(/\r?\n\r?\n/);
+          buffer = chunks.pop() ?? "";
+          for (const chunk of chunks) {
+            emitChunk(chunk);
+          }
+        }
+        if (buffer.trim()) {
+          emitChunk(buffer);
+        }
+      } catch (error) {
+        if (error instanceof HydraApiError) throw error;
+        throw new HydraApiError({
+          kind: "network",
+          message:
+            (error instanceof DOMException || error instanceof Error) && error.name === "AbortError"
+              ? "Stream aborted"
+              : "HydraLab stream interrupted",
+        });
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {
+          // stream already closed
+        }
+        reader.releaseLock();
       }
     },
   };
 }
 
 async function normalizeHttpError(response: Response): Promise<ApiError> {
-  let message = response.statusText || "Request failed";
-  try {
-    const payload = await response.json();
-    const detail = payload.detail ?? payload.message;
-    message = typeof detail === "string" ? detail : JSON.stringify(detail);
-  } catch {
-    message = await response.text().catch(() => message);
+  const fallback = response.statusText || "Request failed";
+  const raw = await response.text().catch(() => "");
+  let message = raw.trim() || fallback;
+  if (raw.trim()) {
+    try {
+      const payload = JSON.parse(raw) as Record<string, unknown> | null;
+      if (payload && typeof payload === "object") {
+        const detail = payload.detail ?? payload.message ?? payload.error;
+        if (typeof detail === "string") {
+          if (detail.trim()) {
+            message = detail;
+          }
+        } else if (detail !== undefined && detail !== null) {
+          message = JSON.stringify(detail);
+        }
+      }
+    } catch {
+      // keep raw text fallback
+    }
   }
   if (response.status === 401 || response.status === 403) {
     return {

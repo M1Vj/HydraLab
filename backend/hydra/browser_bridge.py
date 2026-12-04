@@ -38,8 +38,11 @@ def should_capture(payload: Any) -> CaptureDecision:
         return CaptureDecision(False, "permission-denied", "Host or source type is blocked.")
 
     parsed = urlparse(str(payload.url))
-    if parsed.scheme in INTERNAL_SCHEMES:
+    scheme = parsed.scheme.lower()
+    if scheme in INTERNAL_SCHEMES:
         return CaptureDecision(False, "permission-denied", "Browser-internal pages are excluded.")
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        return CaptureDecision(False, "permission-denied", "Only http(s) pages with a valid host may be captured.")
 
     if payload.incognito:
         return CaptureDecision(False, "permission-denied", "Private or incognito contexts are excluded.")

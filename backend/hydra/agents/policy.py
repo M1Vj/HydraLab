@@ -128,9 +128,12 @@ def _is_untrusted(value: str) -> bool:
     return str(value or "").lower() in {TRUST_UNTRUSTED, "untrusted", "untrusted-external"}
 
 
+_PROTECTED_CONTEXT_FILES_LOWER: frozenset[str] = frozenset(name.lower() for name in PROTECTED_CONTEXT_FILES)
+
+
 def _targets_protected_context_file(request: WriteRequest) -> bool:
-    ref = (request.target_ref or "").split("/")[-1]
-    return ref in PROTECTED_CONTEXT_FILES
+    ref = str(request.target_ref or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return ref in _PROTECTED_CONTEXT_FILES_LOWER
 
 
 def evaluate_write(request: WriteRequest) -> PolicyDecision:
@@ -169,7 +172,7 @@ def evaluate_write(request: WriteRequest) -> PolicyDecision:
     # regardless of provenance or mode. Untrusted provenance already returned above;
     # this forces approval even for a trusted, low-risk write under enabled Full
     # Access, matching the "protected files only land via approval" contract.
-    if request.action_kind == "context_file_write" and _targets_protected_context_file(request):
+    if _targets_protected_context_file(request):
         return PolicyDecision(
             outcome=Outcome.APPROVAL_REQUIRED.value,
             reason="protected context file requires explicit approval in every mode",

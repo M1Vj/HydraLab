@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Info, LockKeyhole, Pause, Paperclip, Play, Plus, Search, Send, ShieldQuestion, X } from "lucide-react";
 import { api, type AgentApproval, type AssistantModes, type Chat, type ChatMessage, type ContextRef, type SendScopeResult } from "../../lib/api";
 import type { PanelComponentProps } from "../panelRegistry";
@@ -117,63 +117,122 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
   const [pickerType, setPickerType] = useState(PICKER_TYPES[0].type);
   const [pickerValue, setPickerValue] = useState("");
   const { prompt, dialog } = usePrompt();
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const activeChatRef = useRef<string | null>(null);
+  activeChatRef.current = chatId;
 
   const streaming = stream.status === "streaming";
   const consentBlocked = isConsentBlocked(stream);
+  const searchSeqRef = useRef(0);
 
   useEffect(() => {
     void loadChats();
+    return () => {
+      streamAbortRef.current?.abort();
+    };
   }, []);
 
-  async function loadChats() {
+  async function loadChats(expectedSearchSeq?: number) {
+    const seq = expectedSearchSeq ?? ++searchSeqRef.current;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
     setLoading(true);
     setError(null);
+    setStream(initialStreamState());
     try {
       const list = await fetchChats(PROJECT_ID);
+      if (seq !== searchSeqRef.current) return;
       setChats(list);
       const first = list[0]?.id ?? null;
       setChatId(first);
-      if (first) setMessages(await fetchMessages(first));
+      activeChatRef.current = first;
+      if (first) {
+        const nextMessages = await fetchMessages(first);
+        if (activeChatRef.current === first && seq === searchSeqRef.current) {
+          setMessages(nextMessages);
+        }
+      } else {
+        setMessages([]);
+      }
     } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
+      if (seq === searchSeqRef.current) {
+        setError(caught instanceof Error ? caught : new Error(String(caught)));
+      }
     } finally {
-      setLoading(false);
+      if (seq === searchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }
 
   async function selectChat(id: string) {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
     setChatId(id);
+    activeChatRef.current = id;
+    setError(null);
     setStream(initialStreamState(id));
-    setMessages(await fetchMessages(id));
+    try {
+      const nextMessages = await fetchMessages(id);
+      if (activeChatRef.current === id) {
+        setMessages(nextMessages);
+      }
+    } catch (caught) {
+      if (activeChatRef.current === id) {
+        setError(caught instanceof Error ? caught : new Error(String(caught)));
+      }
+    }
   }
 
   async function onCreateChat() {
-    const name = await prompt({ title: "New chat name", defaultValue: "New chat", confirmLabel: "Create" });
-    if (!name) return;
-    const chat = await createChat(PROJECT_ID, name);
-    await loadChats();
-    void selectChat(chat.id);
+    try {
+      const name = await prompt({ title: "New chat name", defaultValue: "New chat", confirmLabel: "Create" });
+      if (!name) return;
+      const chat = await createChat(PROJECT_ID, name);
+      await loadChats();
+      await selectChat(chat.id);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error(String(caught)));
+    }
   }
 
   async function onRename(id: string) {
-    const name = await prompt({ title: "Rename chat", confirmLabel: "Rename" });
-    if (!name) return;
-    await renameChat(id, name);
-    await loadChats();
+    try {
+      const name = await prompt({ title: "Rename chat", confirmLabel: "Rename" });
+      if (!name) return;
+      await renameChat(id, name);
+      await loadChats();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error(String(caught)));
+    }
   }
 
   async function onArchive(id: string, archived: boolean) {
-    await archiveChat(id, archived);
-    await loadChats();
+    try {
+      await archiveChat(id, archived);
+      await loadChats();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error(String(caught)));
+    }
   }
 
   async function onSearch(term: string) {
     setSearchTerm(term);
-    if (!term.trim()) {
-      await loadChats();
-      return;
+    const seq = ++searchSeqRef.current;
+    try {
+      if (!term.trim()) {
+        await loadChats(seq);
+        return;
+      }
+      const results = await searchChats(PROJECT_ID, term);
+      if (seq === searchSeqRef.current) {
+        setChats(results);
+      }
+    } catch (caught) {
+      if (seq === searchSeqRef.current) {
+        setError(caught instanceof Error ? caught : new Error(String(caught)));
+      }
     }
-    setChats(await searchChats(PROJECT_ID, term));
   }
 
   function addRef() {
@@ -199,7 +258,11 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
 
   async function sendMessage() {
     const message = input.trim();
-    if (!message || streaming || !chatId) return;
+    const targetChatId = chatId;
+    if (!message || streaming || !targetChatId) return;
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
     setInput("");
     const contextRefs = buildContextRefs(refs);
     setMessages((current) => [
@@ -207,33 +270,52 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
       { id: `local-${Date.now()}`, role: "user", content: message, context_refs: contextRefs },
       { id: "streaming", role: "assistant", content: "" },
     ]);
-    let next = initialStreamState(chatId);
+    let next = initialStreamState(targetChatId);
     setStream(next);
     try {
-      await api.stream("/api/chat/completions", { chat_id: chatId, project_id: PROJECT_ID, message, context_refs: contextRefs }, (event) => {
-        next = reduceStreamEvent(next, event as StreamEvent);
-        setStream(next);
-        const evt = event as { type?: string; content?: string };
-        if (evt.type === "status" && evt.content) announce(evt.content);
-        if (evt.type === "message") {
-          setMessages((current) => current.map((row) => (row.id === "streaming" ? { ...row, content: next.assistantContent } : row)));
-        }
-      });
+      await api.stream(
+        "/api/chat/completions",
+        { chat_id: targetChatId, project_id: PROJECT_ID, message, context_refs: contextRefs },
+        (event) => {
+          if (controller.signal.aborted || activeChatRef.current !== targetChatId) return;
+          next = reduceStreamEvent(next, event as StreamEvent);
+          setStream(next);
+          const evt = event as { type?: string; content?: string };
+          if (evt.type === "status" && evt.content) announce(evt.content);
+          if (evt.type === "message") {
+            setMessages((current) => current.map((row) => (row.id === "streaming" ? { ...row, content: next.assistantContent } : row)));
+          }
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || activeChatRef.current !== targetChatId) return;
       if (next.status === "blocked") {
         setMessages((current) => current.filter((row) => row.id !== "streaming"));
         announce(next.blockedReason ?? "Send blocked");
+      } else if (next.status === "streaming") {
+        setStream(initialStreamState(targetChatId));
       }
       setRefs([]);
       setScope(null);
-      await loadMessagesOnly(chatId);
+      await loadMessagesOnly(targetChatId);
     } catch (caught) {
+      if (controller.signal.aborted || activeChatRef.current !== targetChatId) return;
+      setStream(initialStreamState(targetChatId));
+      setMessages((current) => current.filter((row) => row.id !== "streaming"));
       setError(caught instanceof Error ? caught : new Error(String(caught)));
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
     }
   }
 
   async function loadMessagesOnly(id: string) {
     try {
-      setMessages(await fetchMessages(id));
+      const nextMessages = await fetchMessages(id);
+      if (activeChatRef.current === id) {
+        setMessages(nextMessages);
+      }
     } catch {
       /* keep optimistic view */
     }

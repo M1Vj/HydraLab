@@ -685,6 +685,11 @@ def create_app() -> FastAPI:
     ) -> dict[str, object]:
         policy = await _mode_policy(session, request.project_id)
         privacy = _assistant_privacy()
+        if privacy.get("offline_only"):
+            raise HTTPException(
+                status_code=403,
+                detail={"reason": "offline-only mode blocks autonomous browser runs"},
+            )
         mode = policy.default_mode or privacy["default_mode"]
         driver = PlaywrightBrowserResearchDriver(headless=False)
         runner = AutonomousBrowserResearchRunner(
@@ -989,15 +994,22 @@ def create_app() -> FastAPI:
             set_skill_enabled(_skill_state_dir(), skill, request.enabled)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _load_skills().get(skill_id).to_api()
+        updated = _load_skills().get(skill_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="skill not found")
+        return updated.to_api()
 
     @app.put("/api/skills/{skill_id}")
     async def edit_skill(skill_id: str, request: SkillEditRequest) -> dict[str, object]:
         registry = _load_skills()
-        if registry.get(skill_id) is None:
+        skill = registry.get(skill_id)
+        if skill is None:
             raise HTTPException(status_code=404, detail="skill not found")
-        reason = edit_skill_text(_skill_state_dir(), skill_id, request.text)
-        return {"skill": _load_skills().get(skill_id).to_api(), "validation_error": reason}
+        reason = edit_skill_text(_skill_state_dir(), skill_id, request.text, expected_scope=skill.scope)
+        updated = _load_skills().get(skill_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="skill not found")
+        return {"skill": updated.to_api(), "validation_error": reason}
 
     @app.post("/api/skills/{skill_id}/restore")
     async def restore_skill_default(skill_id: str) -> dict[str, object]:
@@ -1008,7 +1020,10 @@ def create_app() -> FastAPI:
         if skill.scope != "builtin":
             raise HTTPException(status_code=400, detail="only built-in skills restore to factory text")
         restore_skill(_skill_state_dir(), skill_id)
-        return _load_skills().get(skill_id).to_api()
+        updated = _load_skills().get(skill_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="skill not found")
+        return updated.to_api()
 
     # ----------------------------------------------------- orchestrator / agent runs
     @app.get("/api/orchestrator/stages")
@@ -1476,10 +1491,13 @@ def create_app() -> FastAPI:
         if authorization.startswith("Bearer "):
             token = authorization[len("Bearer "):]
         document_type = _infer_collab_document_type(document_id)
-        async with async_session_maker() as session:
+        # Authenticate and load replay log in a short-lived session that closes
+        # BEFORE entering the long-lived WebSocket loop, so idle connections
+        # never hold an uncommitted SQLite transaction or checked-out connection.
+        async with async_session_maker() as auth_session:
             try:
                 connection = await _COLLAB_SYNC_TRANSPORT.connect(
-                    session,
+                    auth_session,
                     project_id=project_id,
                     document_id=document_id,
                     auth_token=token,
@@ -1499,93 +1517,101 @@ def create_app() -> FastAPI:
                 connection.disconnect()
                 await websocket.close(code=1008)
                 return
+        # Wrap accept, room registration, replay, and receive loop in a single
+        # try/finally so SyncConnection and room membership can never leak on
+        # early disconnects. Join the room BEFORE loading the replay log so
+        # concurrent peer broadcasts are never missed (Yjs merges overlaps
+        # idempotently).
+        try:
             await websocket.accept()
-            await websocket.send_json(
+            # Join with buffering enabled BEFORE loading the replay log so live
+            # peer broadcasts are queued (never dropped and never sent
+            # concurrently with ASGI replay frames) until replay finishes.
+            _COLLAB_ROOMS.join(project_id, document_id, websocket, buffering=True)
+            async with async_session_maker() as replay_session:
+                replay_log = await CollaborationDocumentStore(replay_session).load_updates(
+                    project_id=project_id, document_id=document_id
+                )
+            await _COLLAB_ROOMS.send_json(
+                websocket,
                 {
                     "type": "presence",
                     "sync_state": "synced",
                     "document_id": document_id,
+                    "replay_count": len(replay_log),
                     "collaborator": {
                         "id": connection.collaborator_id,
                         "display_name": connection.display_name,
                         "permission": connection.permission,
                     },
-                }
+                },
             )
             # Replay the persisted Yjs update log so a joining (or reconnecting,
             # or post-restart) client rebuilds the document's collaborative state
-            # before it starts editing.
-            doc_store = CollaborationDocumentStore(session)
-            # Read the replay log in a dedicated short-lived session: a bare SELECT
-            # on the long-lived handler session autobegins a transaction that never
-            # commits, and rolling it back during task cancellation (client
-            # disconnect while parked in receive) deadlocks the aiosqlite worker
-            # thread on loop shutdown. A committed/closed session leaves nothing to
-            # unwind, so the handler cancels cleanly.
-            async with async_session_maker() as replay_session:
-                replay_log = await CollaborationDocumentStore(replay_session).load_updates(
-                    project_id=project_id, document_id=document_id
-                )
+            # before receiving live room broadcasts.
             for update_b64 in replay_log:
-                await websocket.send_json({"type": "document-update", "update": update_b64})
-            _COLLAB_ROOMS.join(project_id, document_id, websocket)
-            try:
-                while connection.connected:
-                    try:
-                        message = await asyncio.wait_for(
-                            websocket.receive_text(), timeout=_COLLAB_REVOKE_POLL_SECONDS
-                        )
-                    except asyncio.TimeoutError:
-                        # Poll tick: a revoke() elsewhere flips connection.connected,
-                        # so a revoked IDLE socket is closed on the next loop check
-                        # instead of hanging on receive indefinitely.
+                await _COLLAB_ROOMS.send_json(
+                    websocket,
+                    {"type": "document-update", "update": update_b64},
+                )
+            await _COLLAB_ROOMS.flush_buffered(websocket)
+            while connection.connected:
+                try:
+                    message = await asyncio.wait_for(
+                        websocket.receive_text(), timeout=_COLLAB_REVOKE_POLL_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    # Poll tick: a revoke() elsewhere flips connection.connected,
+                    # so a revoked IDLE socket is closed on the next loop check
+                    # instead of hanging on receive indefinitely.
+                    continue
+                # Re-run the exclusion filter on EVERY frame: even on an
+                # allowlisted document, a payload carrying secret-like content
+                # is dropped rather than relayed to collaborators.
+                if _COLLAB_EXCLUSION_FILTER.serialize(
+                    DocumentCandidate(path=document_id, document_type=document_type, content=message)
+                ) is None:
+                    continue
+                # Persist real Yjs document updates so edits survive reconnect
+                # and restart. Enforce per-connection RBAC on every frame:
+                # presence/awareness are allowed for all authenticated roles,
+                # comments require comment/edit, and document mutations
+                # (document-update or raw text) require edit permission.
+                try:
+                    parsed = json.loads(message)
+                except (TypeError, ValueError):
+                    parsed = None
+                raw_frame_type = parsed.get("type") if isinstance(parsed, dict) else None
+                frame_type = raw_frame_type if isinstance(raw_frame_type, str) else None
+                if frame_type in {"presence", "awareness"}:
+                    pass
+                elif frame_type == "comment":
+                    if connection.permission not in {"comment", "edit"}:
+                        await _COLLAB_ROOMS.send_json(websocket, {"type": "error", "detail": "comment permission required"})
                         continue
-                    # Re-run the exclusion filter on EVERY frame: even on an
-                    # allowlisted document, a payload carrying secret-like content
-                    # is dropped rather than relayed to collaborators.
-                    if _COLLAB_EXCLUSION_FILTER.serialize(
-                        DocumentCandidate(path=document_id, document_type=document_type, content=message)
-                    ) is None:
+                else:
+                    if connection.permission != "edit":
+                        await _COLLAB_ROOMS.send_json(websocket, {"type": "error", "detail": "edit permission required"})
                         continue
-                    # Persist real Yjs document updates so edits survive reconnect
-                    # and restart. Enforce per-connection RBAC on every frame:
-                    # presence/awareness are allowed for all authenticated roles,
-                    # comments require comment/edit, and document mutations
-                    # (document-update or raw text) require edit permission.
-                    try:
-                        parsed = json.loads(message)
-                    except (TypeError, ValueError):
-                        parsed = None
-                    raw_frame_type = parsed.get("type") if isinstance(parsed, dict) else None
-                    frame_type = raw_frame_type if isinstance(raw_frame_type, str) else None
-                    if frame_type in {"presence", "awareness"}:
-                        pass
-                    elif frame_type == "comment":
-                        if connection.permission not in {"comment", "edit"}:
-                            await websocket.send_json({"type": "error", "detail": "comment permission required"})
-                            continue
-                    else:
-                        if connection.permission != "edit":
-                            await websocket.send_json({"type": "error", "detail": "edit permission required"})
-                            continue
-                        if isinstance(parsed, dict) and frame_type == "document-update" and parsed.get("update"):
-                            await doc_store.append_update(
+                    if isinstance(parsed, dict) and frame_type == "document-update" and parsed.get("update"):
+                        async with async_session_maker() as write_session:
+                            await CollaborationDocumentStore(write_session).append_update(
                                 project_id=project_id, document_id=document_id, update_b64=str(parsed["update"])
                             )
-                    # Echo (harmless idempotent apply for the sender) and fan out
-                    # to every other socket editing this document.
-                    await websocket.send_text(message)
-                    await _COLLAB_ROOMS.broadcast(project_id, document_id, message, sender=websocket)
-            except WebSocketDisconnect:
+                # Echo (harmless idempotent apply for the sender) and fan out
+                # to every other socket editing this document.
+                await _COLLAB_ROOMS.send_text(websocket, message)
+                await _COLLAB_ROOMS.broadcast(project_id, document_id, message, sender=websocket)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            _COLLAB_ROOMS.leave(project_id, document_id, websocket)
+            connection.disconnect()
+            try:
+                await websocket.close(code=1000)
+            except RuntimeError:
+                # Socket already closed by the peer or the disconnect path.
                 pass
-            finally:
-                _COLLAB_ROOMS.leave(project_id, document_id, websocket)
-                connection.disconnect()
-                try:
-                    await websocket.close(code=1000)
-                except RuntimeError:
-                    # Socket already closed by the peer or the disconnect path.
-                    pass
 
     # ------------------------------------------- autonomy safety shell
     @app.get("/api/autonomy/policy")
@@ -2500,19 +2526,22 @@ def create_app() -> FastAPI:
 
         recovery_items = []
         for journal in NoteFileService(session, hydra_project_root()).list_recovery_journals():
+            journal_id = journal.get("journal_id") or journal.get("id")
+            if not journal_id:
+                continue
             recovery_items.append(
                 {
-                    "id": f"recovery:{journal['id']}",
+                    "id": f"recovery:{journal_id}",
                     "item_type": "note-recovery",
-                    "title": f"Recovery draft: {journal.get('note_id') or journal['id']}",
+                    "title": f"Recovery draft: {journal.get('note_id') or journal_id}",
                     "summary": "Unsaved note recovery journal is pending review.",
                     "origin_type": "note-files",
-                    "origin_id": journal["id"],
+                    "origin_id": journal_id,
                     "target_type": "note",
                     "target_id": journal.get("note_id"),
-                    "status": "pending",
+                    "status": journal.get("status") or "pending",
                     "payload": journal,
-                    "created_at": journal.get("updated_at") or 0,
+                    "created_at": journal.get("updated_at") or journal.get("created_at") or 0,
                 }
             )
 
@@ -3884,7 +3913,8 @@ def create_app() -> FastAPI:
     @app.get("/api/export/workspace")
     async def export_workspace(project_id: str = "default", session: AsyncSession = Depends(get_session)) -> dict[str, object]:
         repo = Repository(session)
-        return await repo.export_workspace(project_id=project_id)
+        payload = await repo.export_workspace(project_id=project_id)
+        return _scrub_payload_strings(payload)
 
     @app.post("/api/reviews/analyze")
     def analyze_review(request: WritingReviewRequest) -> dict[str, object]:
@@ -4153,7 +4183,8 @@ def write_chat_artifact(project_root: Path, chat: dict[str, Any], messages: list
     """
     chats_dir = project_root / "work" / "chats"
     chats_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = "".join(c for c in str(chat.get("name") or "chat") if c.isalnum() or c in (" ", "_", "-")).strip() or "chat"
+    raw_name = scrub_secret_text(str(chat.get("name") or "chat"))
+    safe_name = "".join(c for c in raw_name if c.isalnum() or c in (" ", "_", "-")).strip() or "chat"
     stamp = int(time.time())
     path = chats_dir / f"{safe_name}-{stamp}.md"
     ids = [m["id"] for m in messages]
@@ -4180,8 +4211,18 @@ def write_chat_artifact(project_root: Path, chat: dict[str, Any], messages: list
         lines.append("")
         lines.append(str(message.get("content") or ""))
         lines.append("")
-    path.write_text("\n".join(lines), encoding="utf-8")
+    path.write_text(scrub_secret_text("\n".join(lines)), encoding="utf-8")
     return path
+
+
+def _scrub_payload_strings(value: Any) -> Any:
+    if isinstance(value, str):
+        return scrub_secret_text(value)
+    if isinstance(value, list):
+        return [_scrub_payload_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub_payload_strings(val) for key, val in value.items()}
+    return value
 
 
 def motivating_excerpt(text: str) -> str:

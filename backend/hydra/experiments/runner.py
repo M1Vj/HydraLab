@@ -239,10 +239,24 @@ class ExperimentRunner:
         run.started_at = _utcnow()
         await self._save(run)
 
-        process = runner.spawn(argv)
-        _ACTIVE[run.id] = process
+        process: Optional[SandboxProcess] = None
         try:
+            process = runner.spawn(argv)
+            _ACTIVE[run.id] = process
             result = await asyncio.to_thread(process.wait)
+        except BaseException as exc:
+            if process is not None:
+                try:
+                    process.terminate()
+                except Exception:
+                    pass
+            if isinstance(exc, Exception):
+                run.status = run_status.STATUS_FAILED
+                run.reason = (str(exc) or exc.__class__.__name__)[:500]
+                run.ended_at = _utcnow()
+                await self._save(run)
+                raise RunLifecycleError(run.reason) from exc
+            raise
         finally:
             _ACTIVE.pop(run.id, None)
             shutil.rmtree(scratch, ignore_errors=True)

@@ -27,6 +27,39 @@ DESTRUCTIVE_SUBCOMMANDS: frozenset[str] = frozenset(
     {"reset", "checkout", "clean", "rebase", "merge", "push"}
 )
 
+# Strict per-subcommand allowlist of safe Git options for destructive ops (DEC-6).
+# Using an exact allowlist (never a denylist) prevents Git's parse-options
+# unambiguous long-option prefix matching (e.g. ``--exe=``, ``--ex=``,
+# ``--rece=``) and arbitrary config/exec flag injection.
+_ALLOWED_DESTRUCTIVE_FLAGS: dict[str, frozenset[str]] = {
+    "reset": frozenset({"--soft", "--mixed", "--hard", "--merge", "--keep", "--quiet", "-q"}),
+    "checkout": frozenset({"-b", "-B", "--force", "-f", "--detach", "--track", "--no-track", "--quiet", "-q", "--ours", "--theirs"}),
+    "clean": frozenset({"-f", "--force", "-d", "-n", "--dry-run", "-q", "--quiet"}),
+    "rebase": frozenset({"--abort", "--continue", "--skip", "--onto", "--autostash", "--no-autostash", "--quiet", "-q"}),
+    "merge": frozenset({"--abort", "--continue", "--no-ff", "--ff-only", "--ff", "--squash", "--no-commit", "--no-edit", "--quiet", "-q"}),
+    "push": frozenset({"--force", "-f", "--force-with-lease", "--set-upstream", "-u", "--tags", "--delete", "-d", "--dry-run", "-n", "--quiet", "-q"}),
+}
+
+
+def _validate_destructive_args(subcommand: str, args: list[str]) -> None:
+    allowed = _ALLOWED_DESTRUCTIVE_FLAGS.get(subcommand, frozenset())
+    for arg in args:
+        text = str(arg or "")
+        if not text:
+            continue
+        if text == "--":
+            break
+        if text.startswith("-") and text != "-":
+            if text in allowed:
+                continue
+            if subcommand == "push" and text.startswith("--force-with-lease="):
+                continue
+            # Allow compact short-flag clusters (e.g. ``-fd`` for clean) ONLY
+            # when every single flag letter is individually allowlisted.
+            if not text.startswith("--") and len(text) > 2 and all(f"-{ch}" in allowed for ch in text[1:]):
+                continue
+            raise GitError(f"disallowed git option for {subcommand}: {text}")
+
 
 class GitError(RuntimeError):
     pass
@@ -124,8 +157,10 @@ class GitService:
         """Record a commit. Only ever called from an explicit user click (HL-GIT-03)."""
         if not message.strip():
             raise GitError("commit message required")
-        add_target = paths if paths else ["-A"]
-        self._run(["add", *add_target])
+        if paths:
+            self._run(["add", "--", *paths])
+        else:
+            self._run(["add", "-A"])
         result = self._run([*self._identity_flags(), "commit", "-m", message])
         if not result.ok:
             raise GitError(result.stderr.strip() or "commit failed")
@@ -155,7 +190,12 @@ class GitService:
         # Resolve the target ref to a concrete commit BEFORE the checkpoint so the
         # checkpoint (which advances HEAD) cannot capture the edit we are about to
         # discard as the "previous version".
-        resolved = self._run(["rev-parse", ref]).stdout.strip() or ref
+        if str(ref or "").startswith("-"):
+            raise GitError(f"invalid git ref: {ref}")
+        rev = self._run(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
+        if not rev.ok or not rev.stdout.strip():
+            raise GitError(rev.stderr.strip() or f"unknown git ref: {ref}")
+        resolved = rev.stdout.strip()
         checkpoint = self.checkpoint(f"before restore {path}")
         result = self._run(["checkout", resolved, "--", path])
         if not result.ok:
@@ -168,6 +208,7 @@ class GitService:
             raise GitError(f"not a recognized destructive git op: {subcommand}")
         if not approved:
             raise GitError("destructive git operation requires explicit UI approval")
+        _validate_destructive_args(subcommand, args)
         result = self._run([subcommand, *args])
         if not result.ok:
             raise GitError(result.stderr.strip() or f"{subcommand} failed")

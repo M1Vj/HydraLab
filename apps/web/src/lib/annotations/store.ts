@@ -1,3 +1,5 @@
+import { api } from "../api";
+
 export type AnnotationType = "highlight" | "underline" | "note";
 
 export type PdfAnnotationRecord = {
@@ -36,21 +38,6 @@ export type ViewportRect = {
   width: number;
   height: number;
 };
-
-function apiBaseUrl(): string | null {
-  const configured = import.meta.env.VITE_HYDRA_API_BASE_URL as string | undefined;
-  if (configured) return configured.replace(/\/$/, "");
-  if (!import.meta.env.DEV) return "";
-  return null;
-}
-
-function annotationApiPath(path: string): string {
-  const base = apiBaseUrl();
-  if (base === null) {
-    throw new Error("Hydra annotation API is not configured for this dev server");
-  }
-  return `${base}${path}`;
-}
 
 export function normalizedQuadFromRect(rect: ViewportRect, pageWidth: number, pageHeight: number): number[] {
   if (pageWidth <= 0 || pageHeight <= 0) {
@@ -124,37 +111,18 @@ export function shouldAutoCreateClaim(autoCreateEnabled: boolean): boolean {
 }
 
 export async function listAnnotations(sourceId: string): Promise<PdfAnnotationRecord[]> {
-  const base = apiBaseUrl();
-  if (base === null) return [];
-  const response = await fetch(`${base}/api/annotations/${encodeURIComponent(sourceId)}`);
-  if (!response.ok) {
-    throw new Error(`Failed to load annotations: ${response.status}`);
-  }
-  const payload = (await response.json()) as { annotations: PdfAnnotationRecord[] };
+  const payload = await api.get<{ annotations: PdfAnnotationRecord[] }>(`/api/annotations/${encodeURIComponent(sourceId)}`);
   return payload.annotations;
 }
 
 export async function createAnnotation(sourceId: string, draft: AnnotationDraft): Promise<PdfAnnotationRecord> {
-  const response = await fetch(annotationApiPath(`/api/annotations/${encodeURIComponent(sourceId)}`), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(draft),
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to create annotation: ${response.status}`);
-  }
-  const payload = (await response.json()) as { annotation: PdfAnnotationRecord };
+  const payload = await api.post<{ annotation: PdfAnnotationRecord }>(`/api/annotations/${encodeURIComponent(sourceId)}`, draft);
   return payload.annotation;
 }
 
 export async function createClaimFromAnnotation(sidecarRecordId: string, autoCreate: boolean) {
-  const response = await fetch(annotationApiPath(`/api/annotations/${encodeURIComponent(sidecarRecordId)}/claim`), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ auto_create: shouldAutoCreateClaim(autoCreate) }),
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to route annotation claim action: ${response.status}`);
-  }
-  return response.json() as Promise<{ created_claim: { id: string; status: string; text: string } | null; review_item: unknown }>;
+  return api.post<{ created_claim: { id: string; status: string; text: string } | null; review_item: unknown }>(
+    `/api/annotations/${encodeURIComponent(sidecarRecordId)}/claim`,
+    { auto_create: shouldAutoCreateClaim(autoCreate) },
+  );
 }
