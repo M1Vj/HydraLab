@@ -190,6 +190,15 @@ class ExperimentRunner:
             raise RunLifecycleError(run.reason)
 
         approval = await self._require_approved(run)
+        approved_argv = self._argv_from_config(run)
+        approval_payload = json.loads(approval.payload_json or "{}")
+        if isinstance(approval_payload, dict) and "argv" in approval_payload:
+            recorded_argv = approval_payload["argv"]
+            if not isinstance(recorded_argv, list) or list(recorded_argv) != approved_argv:
+                raise RunLifecycleError("experiment configuration argv does not match approved command")
+        if argv is not None and list(argv) != approved_argv:
+            raise RunLifecycleError("argv override does not match approved experiment configuration")
+
         # Consume the approval so it can never authorise a second start (H1).
         approval.status = "consumed"
         approval.decision = "applied"
@@ -201,15 +210,14 @@ class ExperimentRunner:
         # Pre-run checkpoint via the 03-01 service; pin its id on the run.
         checkpoint = await self.checkpoints.create(
             project_id=run.project_id,
-            run_id=run.id,
+            run_id=None,
             label=f"pre-run {run.label or run.id}",
             target=run.label or run.id,
         )
         run.checkpoint_ref = checkpoint.id
         await self._audit(run, action="run_code", state="applied")
 
-        argv = list(argv) if argv is not None else self._argv_from_config(run)
-        await self._execute(run, resolved, argv)
+        await self._execute(run, resolved, approved_argv)
         return run
 
     async def _execute(self, run: ExperimentRun, resolved: ResolvedBackend, argv: Sequence[str]) -> None:
@@ -357,7 +365,7 @@ class ExperimentRunner:
     async def _audit(self, run: ExperimentRun, *, action: str, state: str) -> None:
         await self.audit.append(
             project_id=run.project_id,
-            run_id=run.id,
+            run_id=None,
             actor=run.requested_by,
             action=action,
             risk_level="high",

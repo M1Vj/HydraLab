@@ -93,7 +93,19 @@ def resolve_manuscript_style(project_root: Path, manuscript: str | None, global_
     """
     if not manuscript:
         return global_default
-    paper_yaml = Path(project_root) / "writing" / "manuscripts" / manuscript / "paper.yaml"
+    if (
+        manuscript in {".", ".."}
+        or "/" in manuscript
+        or "\\" in manuscript
+        or "\x00" in manuscript
+        or Path(manuscript).is_absolute()
+        or Path(manuscript).name != manuscript
+    ):
+        raise ValueError(f"Unsafe manuscript identifier: {manuscript!r}")
+    manuscripts_root = (Path(project_root) / "writing" / "manuscripts").resolve()
+    paper_yaml = manuscripts_root / manuscript / "paper.yaml"
+    if not paper_yaml.resolve().is_relative_to(manuscripts_root):
+        raise ValueError(f"Manuscript path escapes writing/manuscripts: {manuscript!r}")
     if not paper_yaml.exists():
         return global_default
     try:

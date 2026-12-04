@@ -185,7 +185,7 @@ from hydra.services.export import (
     restore_project,
     safe_sqlite_backup,
 )
-from hydra.services.export.bundle import ExportOptions
+from hydra.services.export.bundle import ExportOptions, scrub_secret_text
 from hydra.storage.project import evaluate_git_init, reindex_notes_from_canonical_files
 from hydra.settings.toml_config import load_settings, save_settings
 from hydra.settings.secrets import InMemorySecretStore, KeyringSecretStore, ProviderSecretService, SecretStore, SecretStoreError
@@ -215,6 +215,7 @@ from hydra.experiments.approval import ExperimentExecutionGate
 from hydra.experiments.logs import RunLogStore
 from hydra.experiments.runner import ExperimentRunner, RunLifecycleError
 from hydra.reproducibility import ReproducibilityBundleBuilder, ManifestVerifier, export_final_report, verify_manuscript_package
+from hydra.reproducibility.builder import resolve_reproducibility_bundle_dir
 from hydra.autonomy.policy import (
     AutonomyPolicy,
     AutonomyPolicyError,
@@ -273,7 +274,6 @@ HYDRALAB_FRONTEND_ORIGINS = {
     for port in range(5173, 5180)
     for origin in (f"http://localhost:{port}", f"http://127.0.0.1:{port}")
 }
-HYDRALAB_BRIDGE_ORIGINS = {HYDRALAB_EXTENSION_ORIGIN, *HYDRALAB_FRONTEND_ORIGINS}
 # The backend may bind any port in PORT_RANGE (8765-8799); when the UI is served
 # from the backend itself its page origin is one of these.
 HYDRALAB_BACKEND_ORIGINS = {
@@ -287,6 +287,7 @@ HYDRALAB_TAURI_ORIGINS = {"tauri://localhost", "http://tauri.localhost", "https:
 # page (e.g. https://evil.example) is not in this set, so its drive-by POST to the
 # loopback API is refused before the handler runs (CSRF containment).
 HYDRALAB_APP_ORIGINS = HYDRALAB_FRONTEND_ORIGINS | HYDRALAB_BACKEND_ORIGINS | HYDRALAB_TAURI_ORIGINS
+HYDRALAB_BRIDGE_ORIGINS = {HYDRALAB_EXTENSION_ORIGIN, *HYDRALAB_APP_ORIGINS}
 CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 EXTENSION_BRIDGE_PATHS = {
     "/api/browser/handshake",
@@ -294,6 +295,18 @@ EXTENSION_BRIDGE_PATHS = {
     "/api/browser/selection",
     "/api/browser/propose-source",
 }
+# Read-only UI routes under /api/browser/* where browsers omit the Origin header
+# on same-origin GET requests from the packaged web UI. Foreign Origin headers
+# are still rejected with 403.
+BROWSER_UI_SAFE_GET_PATHS = frozenset(
+    {
+        "/api/browser/actions",
+        "/api/browser/action-log",
+        "/api/browser/autonomous-runs",
+        "/api/browser/permissions",
+        "/api/browser/modes",
+    }
+)
 RAW_SECRET_PREFIXES = (
     "sk-",
     "ai-",
@@ -476,13 +489,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Hydra Phase 1 Research API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:8765",
-            "http://127.0.0.1:8765",
-            HYDRALAB_EXTENSION_ORIGIN,
-        ],
+        allow_origins=sorted(HYDRALAB_BRIDGE_ORIGINS),
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -494,7 +501,10 @@ def create_app() -> FastAPI:
         if origin and origin.startswith("chrome-extension://") and path not in EXTENSION_BRIDGE_PATHS:
             return JSONResponse({"detail": "Extension capability not allowed for this endpoint"}, status_code=403)
         if path.startswith("/api/browser") and request.method != "OPTIONS":
-            if origin not in HYDRALAB_BRIDGE_ORIGINS:
+            if origin is None:
+                if not (request.method == "GET" and path in BROWSER_UI_SAFE_GET_PATHS):
+                    return JSONResponse({"detail": "Forbidden browser bridge origin"}, status_code=403)
+            elif origin not in HYDRALAB_BRIDGE_ORIGINS:
                 return JSONResponse({"detail": "Forbidden browser bridge origin"}, status_code=403)
         return await call_next(request)
 
@@ -676,23 +686,27 @@ def create_app() -> FastAPI:
         policy = await _mode_policy(session, request.project_id)
         privacy = _assistant_privacy()
         mode = policy.default_mode or privacy["default_mode"]
+        driver = PlaywrightBrowserResearchDriver(headless=False)
         runner = AutonomousBrowserResearchRunner(
             session,
-            driver=PlaywrightBrowserResearchDriver(headless=False),
+            driver=driver,
             artifact_root=hydra_project_root(),
             token_budget=int(privacy["run_budget"]),
             wall_clock_seconds=int(privacy["wall_clock_seconds"]),
         )
-        result = await runner.start(
-            BrowserRunRequest(
-                project_id=request.project_id,
-                mode=mode,
-                task_id=request.task_id,
-                task_label=request.task_label,
-                steps=[BrowserResearchStep(url=url) for url in request.start_urls],
-                full_access_enabled=bool(policy.full_access_enabled),
+        try:
+            result = await runner.start(
+                BrowserRunRequest(
+                    project_id=request.project_id,
+                    mode=mode,
+                    task_id=request.task_id,
+                    task_label=request.task_label,
+                    steps=[BrowserResearchStep(url=url) for url in request.start_urls],
+                    full_access_enabled=bool(policy.full_access_enabled),
+                )
             )
-        )
+        finally:
+            await driver.close()
         run = await session.get(AgentRun, result.run_id)
         return {
             "run": _agent_run_public(run) if run is not None else {"id": result.run_id, "status": result.state},
@@ -1534,16 +1548,29 @@ def create_app() -> FastAPI:
                     ) is None:
                         continue
                     # Persist real Yjs document updates so edits survive reconnect
-                    # and restart. Non-update frames (awareness, raw text) still
-                    # relay but are not part of the durable log.
+                    # and restart. Enforce per-connection RBAC on every frame:
+                    # presence/awareness are allowed for all authenticated roles,
+                    # comments require comment/edit, and document mutations
+                    # (document-update or raw text) require edit permission.
                     try:
                         parsed = json.loads(message)
                     except (TypeError, ValueError):
                         parsed = None
-                    if isinstance(parsed, dict) and parsed.get("type") == "document-update" and parsed.get("update"):
-                        await doc_store.append_update(
-                            project_id=project_id, document_id=document_id, update_b64=str(parsed["update"])
-                        )
+                    frame_type = parsed.get("type") if isinstance(parsed, dict) else None
+                    if frame_type in {"presence", "awareness"}:
+                        pass
+                    elif frame_type == "comment":
+                        if connection.permission not in {"comment", "edit"}:
+                            await websocket.send_json({"type": "error", "detail": "comment permission required"})
+                            continue
+                    else:
+                        if connection.permission != "edit":
+                            await websocket.send_json({"type": "error", "detail": "edit permission required"})
+                            continue
+                        if isinstance(parsed, dict) and frame_type == "document-update" and parsed.get("update"):
+                            await doc_store.append_update(
+                                project_id=project_id, document_id=document_id, update_b64=str(parsed["update"])
+                            )
                     # Echo (harmless idempotent apply for the sender) and fan out
                     # to every other socket editing this document.
                     await websocket.send_text(message)
@@ -2082,7 +2109,10 @@ def create_app() -> FastAPI:
         project_id: str = "default",
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, object]:
-        bundle_dir = hydra_project_root() / "outputs" / "reproducibility" / project_id / bundle_id
+        try:
+            bundle_dir = resolve_reproducibility_bundle_dir(hydra_project_root(), project_id, bundle_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"reason": str(exc)}) from exc
         if not bundle_dir.exists():
             raise HTTPException(status_code=404, detail={"reason": f"bundle not found: {bundle_id}"})
         return (await ManifestVerifier(session).verify(bundle_dir)).public_dict()
@@ -2093,7 +2123,10 @@ def create_app() -> FastAPI:
         request: ReproducibilityReportRequest,
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, object]:
-        bundle_dir = hydra_project_root() / "outputs" / "reproducibility" / request.project_id / bundle_id
+        try:
+            bundle_dir = resolve_reproducibility_bundle_dir(hydra_project_root(), request.project_id, bundle_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"reason": str(exc)}) from exc
         if not bundle_dir.exists():
             raise HTTPException(status_code=404, detail={"reason": f"bundle not found: {bundle_id}"})
         result = await export_final_report(session, bundle_dir, approval_id=request.approval_id)
@@ -2771,7 +2804,10 @@ def create_app() -> FastAPI:
 
     @app.get("/api/writing/manuscripts/{manuscript}/format")
     async def get_manuscript_format(manuscript: str) -> dict[str, object]:
-        resolved = resolve_manuscript_format(hydra_project_root(), manuscript, _writing_global_defaults())
+        try:
+            resolved = resolve_manuscript_format(hydra_project_root(), manuscript, _writing_global_defaults())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "manuscript": manuscript,
             "format": resolved.format.model_dump(),
@@ -2929,7 +2965,10 @@ def create_app() -> FastAPI:
     ) -> dict[str, object]:
         repo = Repository(session)
         project_root = hydra_project_root()
-        resolved = resolve_manuscript_format(project_root, manuscript, _writing_global_defaults())
+        try:
+            resolved = resolve_manuscript_format(project_root, manuscript, _writing_global_defaults())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         bibliography: list[str] | None = None
         if request.include_bibliography:
@@ -3248,7 +3287,10 @@ def create_app() -> FastAPI:
             if isinstance(csl, dict) and csl:
                 items.append(csl)
         global_default = _resolve_default_citation_style()
-        style = resolve_manuscript_style(hydra_project_root(), request.manuscript, request.style or global_default)
+        try:
+            style = resolve_manuscript_style(hydra_project_root(), request.manuscript, request.style or global_default)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         renderer = CslRenderer(default_style=global_default)
         try:
             entries = renderer.render_bibliography_html(items, style) if request.html else renderer.render_bibliography(items, style)
@@ -3790,7 +3832,7 @@ def create_app() -> FastAPI:
                     safe_title = f"note_{note['id']}"
                 filename = f"notes/{safe_title}.md"
                 content = f"# {note['title']}\n\n{note['body']}"
-                zip_file.writestr(filename, content)
+                zip_file.writestr(filename, scrub_secret_text(content))
 
             # Citations
             citations = await repo.list_citations(project_id=project_id)
@@ -3801,7 +3843,7 @@ def create_app() -> FastAPI:
                 src = sources_map.get(cit["source_id"])
                 src_title = src["title"] if src else "Unknown Source"
                 citations_md.append(f"### Source: {src_title}\n> {cit['text']}\n")
-            zip_file.writestr("citations.md", "\n".join(citations_md))
+            zip_file.writestr("citations.md", scrub_secret_text("\n".join(citations_md)))
 
             # Tasks
             tasks = await repo.list_tasks(project_id=project_id)
@@ -3814,7 +3856,7 @@ def create_app() -> FastAPI:
                 detail = t.get("detail") or ""
                 phase = t.get("phase_indicator") or ""
                 tasks_md.append(f"| {col} | {pos} | {prog}% | {title} | {detail} | {phase} |")
-            zip_file.writestr("tasks.md", "\n".join(tasks_md))
+            zip_file.writestr("tasks.md", scrub_secret_text("\n".join(tasks_md)))
 
             # Raw scrubbed JSON
             raw_data = {
@@ -3827,7 +3869,7 @@ def create_app() -> FastAPI:
                 "settings": await repo.list_settings(),
                 "provider_settings": await repo.list_provider_settings(),
             }
-            zip_file.writestr("metadata.json", json.dumps(raw_data, indent=2))
+            zip_file.writestr("metadata.json", scrub_secret_text(json.dumps(raw_data, indent=2)))
             
         buffer.seek(0)
         await repo.add_event("workspace.exported", "Exported workspace as ZIP archive")

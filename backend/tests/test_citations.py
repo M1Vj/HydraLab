@@ -332,3 +332,17 @@ def test_ris_page_range_roundtrip(page):
     else:
         assert "EP  - 119" in exported.splitlines()
     assert ris_to_csl_json(exported)[0]["page"] == ("101" if page == "101" else "101-119")
+
+
+def test_resolve_manuscript_style_rejects_path_traversal(tmp_path, monkeypatch):
+    from hydra.services.citations import resolve_manuscript_style
+
+    for bad in ("..", ".", "../escape", "a/b", "a\\b", "bad\x00name"):
+        with pytest.raises(ValueError):
+            resolve_manuscript_style(tmp_path, bad, "apa")
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HYDRALAB_PROJECT_ROOT", str(tmp_path))
+    with TestClient(create_app()) as client:
+        res = client.post("/api/citations/render", json={"project_id": "default", "manuscript": "../../escape"})
+        assert res.status_code == 400

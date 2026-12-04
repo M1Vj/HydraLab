@@ -207,7 +207,21 @@ def parse_paper_yaml(text: str) -> dict[str, Any]:
 
 
 def manuscript_paper_yaml_path(project_root: Path, manuscript: str) -> Path:
-    return Path(project_root) / "writing" / "manuscripts" / manuscript / "paper.yaml"
+    if (
+        not manuscript
+        or manuscript in {".", ".."}
+        or "/" in manuscript
+        or "\\" in manuscript
+        or "\x00" in manuscript
+        or Path(manuscript).is_absolute()
+        or Path(manuscript).name != manuscript
+    ):
+        raise ValueError(f"Unsafe manuscript identifier: {manuscript!r}")
+    manuscripts_root = (Path(project_root) / "writing" / "manuscripts").resolve()
+    paper_yaml = manuscripts_root / manuscript / "paper.yaml"
+    if not paper_yaml.resolve().is_relative_to(manuscripts_root):
+        raise ValueError(f"Manuscript path escapes writing/manuscripts: {manuscript!r}")
+    return paper_yaml
 
 
 def resolve_manuscript_format(

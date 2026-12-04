@@ -198,10 +198,36 @@ def _load_manifest(value: str | Path | dict[str, Any]) -> tuple[Path, dict[str, 
 
 def _hash_mismatches(bundle_dir: Path, manifest: dict[str, Any]) -> list[str]:
     mismatches = []
+    artifacts_root = (bundle_dir / "artifacts").resolve()
     for artifact in manifest.get("artifacts", []):
         relpath = str(artifact.get("path") or "")
         expected = str(artifact.get("content_hash") or "")
-        path = bundle_dir / "artifacts" / relpath
-        if not path.exists() or file_content_hash(path) != expected:
+        if not relpath or "\x00" in relpath:
+            mismatches.append(relpath)
+            continue
+        rel = Path(relpath)
+        if rel.is_absolute() or ".." in rel.parts:
+            mismatches.append(relpath)
+            continue
+        path = bundle_dir / "artifacts" / rel
+        try:
+            current = bundle_dir / "artifacts"
+            symlink_found = current.is_symlink()
+            if not symlink_found:
+                for part in rel.parts:
+                    current = current / part
+                    if current.is_symlink():
+                        symlink_found = True
+                        break
+            if symlink_found or path.is_symlink():
+                mismatches.append(relpath)
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(artifacts_root) or resolved == artifacts_root:
+                mismatches.append(relpath)
+                continue
+            if not path.is_file() or file_content_hash(path) != expected:
+                mismatches.append(relpath)
+        except OSError:
             mismatches.append(relpath)
     return mismatches

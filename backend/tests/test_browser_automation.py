@@ -528,3 +528,51 @@ def test_api_start_and_cancel_autonomous_browser_run(tmp_path: Path, monkeypatch
     cancelled = client.post(f"/api/browser/autonomous-runs/{body['run']['id']}/cancel", headers=headers)
     assert cancelled.status_code == 200
     assert cancelled.json()["run"]["status"] == "cancelled"
+
+
+def test_browser_snapshot_folder_prevents_dot_traversal(session: AsyncSession, tmp_path: Path):
+    service = BrowserCaptureService(session, artifact_root=tmp_path)
+    page = DriverPage(url="https://example.org", title="Example", text="hello", snapshot_bytes=b"<html>hi</html>")
+    browser_root = (tmp_path / ".hydralab" / "browser").resolve()
+
+    for bad_project in ("..", ".", "...", "._.", "../../escape"):
+        rel = service._write_snapshot(bad_project, page)
+        written = (tmp_path / rel).resolve()
+        assert written.is_relative_to(browser_root)
+        assert written.exists()
+        if bad_project in ("..", ".", "...", "._."):
+            assert rel.startswith(".hydralab/browser/default/")
+
+
+def test_start_autonomous_browser_run_always_closes_driver_on_error(tmp_path: Path, monkeypatch):
+    import hydra.app as app_module
+
+    closed = []
+
+    class TrackingDriver:
+        def __init__(self, *, headless: bool = False) -> None:
+            self.headless = headless
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    async def failing_start(self, request):
+        raise RuntimeError("simulated driver boom")
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    monkeypatch.setattr(app_module, "PlaywrightBrowserResearchDriver", TrackingDriver)
+    monkeypatch.setattr(app_module.AutonomousBrowserResearchRunner, "start", failing_start)
+
+    with TestClient(create_app(), raise_server_exceptions=False) as client:
+        res = client.post(
+            "/api/browser/autonomous-runs",
+            headers={"Origin": "http://127.0.0.1:5173"},
+            json={
+                "project_id": PROJECT_ID,
+                "task_id": "task-leak-check",
+                "task_label": "Leak check",
+                "start_urls": ["https://openreview.net/forum?id=abc"],
+            },
+        )
+        assert res.status_code == 500
+    assert closed == [True]

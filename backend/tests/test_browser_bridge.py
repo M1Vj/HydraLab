@@ -351,3 +351,33 @@ def test_hl_browse_10_browser_history_permission_is_request_scoped_without_alway
     assert response["scope"] == "single-request"
     assert response["choices"] == ["Allow for this request", "Decline"]
     assert "Always allow" not in response["choices"]
+
+
+def test_packaged_and_tauri_origins_and_same_origin_browser_ui_gets(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    with TestClient(create_app()) as client:
+        # Packaged backend ports and Tauri origins are allowed for CORS & browser routes.
+        for origin in ("http://127.0.0.1:8765", "http://localhost:8780", "tauri://localhost"):
+            res = client.get("/api/browser/actions", headers={"Origin": origin})
+            assert res.status_code == 200
+            assert res.headers.get("access-control-allow-origin") == origin
+
+        # Same-origin UI GETs (browsers omit Origin) work on safe UI routes.
+        for path in (
+            "/api/browser/actions",
+            "/api/browser/action-log",
+            "/api/browser/autonomous-runs",
+            "/api/browser/permissions?project_id=default&host=arxiv.org",
+        ):
+            res = client.get(path)
+            assert res.status_code == 200, (path, res.text)
+            # Foreign Origin on those same GET routes is still rejected with 403.
+            foreign = client.get(path, headers={"Origin": "https://evil.example"})
+            assert foreign.status_code == 403, path
+
+        # Chrome extension remains blocked from non-allowlisted browser UI routes.
+        ext_blocked = client.get("/api/browser/action-log", headers={"Origin": EXT_ORIGIN})
+        assert ext_blocked.status_code == 403
+
+        # Bridge-auth routes still require Origin even for GET.
+        assert client.get("/api/browser/ledger", params={"project_id": "default"}).status_code == 403

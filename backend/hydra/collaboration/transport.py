@@ -11,23 +11,21 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from hydra.collaboration.exclusion import DocumentCandidate, SyncExclusionFilter
 from hydra.collaboration.identity import CollaborationPermissionError, IdentityProvider
 from hydra.database.models import CollaboratorIdentity
+from hydra.storage.runtime import PORT_RANGE
 
-ALLOWED_WS_ORIGINS = {
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-    "http://localhost:5175",
-    "http://127.0.0.1:5175",
-    "http://localhost:5176",
-    "http://127.0.0.1:5176",
-    "http://localhost:5177",
-    "http://127.0.0.1:5177",
-    "http://localhost:5178",
-    "http://127.0.0.1:5178",
-    "http://localhost:5179",
-    "http://127.0.0.1:5179",
-}
+ALLOWED_WS_ORIGINS = (
+    {
+        origin
+        for port in range(5173, 5180)
+        for origin in (f"http://localhost:{port}", f"http://127.0.0.1:{port}")
+    }
+    | {
+        origin
+        for port in PORT_RANGE
+        for origin in (f"http://localhost:{port}", f"http://127.0.0.1:{port}")
+    }
+    | {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}
+)
 
 
 class SyncAuthenticationError(PermissionError):

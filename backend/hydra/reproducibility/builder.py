@@ -36,6 +36,33 @@ from hydra.services.git.service import GitService
 Clock = Callable[[], str]
 
 
+def validate_reproducibility_segment(value: str, *, field_name: str = "segment") -> str:
+    """Validate a single path segment for reproducibility bundle paths."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or Path(value).is_absolute()
+        or Path(value).name != value
+    ):
+        raise ValueError(f"invalid {field_name}: {value!r}")
+    return value
+
+
+def resolve_reproducibility_bundle_dir(project_root: Path, project_id: str, bundle_id: str) -> Path:
+    """Resolve and confine a reproducibility bundle directory under outputs/reproducibility."""
+    safe_project_id = validate_reproducibility_segment(project_id, field_name="project_id")
+    safe_bundle_id = validate_reproducibility_segment(bundle_id, field_name="bundle_id")
+    repro_root = (Path(project_root) / "outputs" / "reproducibility").resolve()
+    bundle_dir = (repro_root / safe_project_id / safe_bundle_id).resolve()
+    if not bundle_dir.is_relative_to(repro_root) or bundle_dir == repro_root:
+        raise ValueError(f"reproducibility bundle path escapes base directory: {project_id}/{bundle_id}")
+    return bundle_dir
+
+
 @dataclass(frozen=True)
 class BundleResult:
     status: str
@@ -76,6 +103,7 @@ class ReproducibilityBundleBuilder:
         self.clock = clock or _now_iso
 
     async def preview(self, project_id: str, run_ids: list[str], project_root: Path) -> dict[str, Any]:
+        validate_reproducibility_segment(project_id, field_name="project_id")
         plan = await self._build_plan(project_id, run_ids, Path(project_root))
         return {
             "status": "preview",
@@ -101,6 +129,7 @@ class ReproducibilityBundleBuilder:
         actor: str = "user",
     ) -> BundleResult:
         project_root = Path(project_root)
+        validate_reproducibility_segment(project_id, field_name="project_id")
         plan = await self._build_plan(project_id, run_ids, project_root)
         manifest = _manifest_from_plan(
             project_id=project_id,
@@ -118,7 +147,7 @@ class ReproducibilityBundleBuilder:
             plan=plan,
             bundle_id=bundle_id,
         )
-        bundle_dir = project_root / "outputs" / "reproducibility" / project_id / bundle_id
+        bundle_dir = resolve_reproducibility_bundle_dir(project_root, project_id, bundle_id)
         target_ref = _target_ref(project_id, run_ids)
 
         async def apply_bundle() -> None:
@@ -198,6 +227,11 @@ class ReproducibilityBundleBuilder:
         manifest_hash: str,
         plan: dict[str, Any],
     ) -> None:
+        repro_root = (Path(plan["project_root"]) / "outputs" / "reproducibility").resolve()
+        resolved_bundle_dir = Path(bundle_dir).resolve()
+        if not resolved_bundle_dir.is_relative_to(repro_root) or resolved_bundle_dir == repro_root:
+            raise ValueError(f"reproducibility bundle path escapes base directory: {bundle_dir}")
+        bundle_dir = resolved_bundle_dir
         if bundle_dir.exists():
             shutil.rmtree(bundle_dir)
         bundle_dir.mkdir(parents=True, exist_ok=True)

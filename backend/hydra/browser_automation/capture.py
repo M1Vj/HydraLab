@@ -167,9 +167,14 @@ class BrowserCaptureService:
         )
 
     def _write_snapshot(self, project_id: str, page: DriverPage) -> str:
-        safe_project = re.sub(r"[^a-zA-Z0-9_.-]+", "_", project_id).strip("_") or "default"
+        safe_project = re.sub(r"[^a-zA-Z0-9_.-]+", "_", project_id).strip("._")
+        if not safe_project or safe_project in {".", ".."}:
+            safe_project = "default"
+        browser_root = (self.artifact_root / ".hydralab" / "browser").resolve()
         rel = Path(".hydralab") / "browser" / safe_project / f"{uuid.uuid4().hex}.html"
-        path = self.artifact_root / rel
+        path = (self.artifact_root / rel).resolve()
+        if not path.is_relative_to(browser_root) or path == browser_root:
+            raise ValueError(f"Snapshot path escapes .hydralab/browser: {project_id!r}")
         path.parent.mkdir(parents=True, exist_ok=True)
         content = page.snapshot_bytes or page.text.encode()
         path.write_bytes(content)

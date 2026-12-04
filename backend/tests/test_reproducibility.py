@@ -384,3 +384,59 @@ async def test_untrusted_content_does_not_auto_promote_without_trust_decision_fl
         item.get("decision") == "auto-applied" and item.get("source_trust") == "untrusted-external"
         for item in export.runs[0].trust_decisions
     )
+
+
+@pytest.mark.asyncio
+async def test_reproducibility_rejects_path_traversal_and_symlink_artifacts(session, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from hydra.app import create_app
+    from hydra.reproducibility.manifest import file_content_hash
+
+    _seed_project(tmp_path)
+    ids = await _seed_records(session)
+    builder = ReproducibilityBundleBuilder(session, clock=lambda: "2026-06-20T00:00:00+00:00")
+
+    for bad_project in ("..", ".", "../escape", "a/b", "a\\b", "bad\x00id"):
+        with pytest.raises(ValueError, match="invalid project_id"):
+            await builder.build(bad_project, [ids["run_id"]], tmp_path)
+
+    # Create a valid bundle and tamper with its artifacts to test verifier confinement.
+    approval = await _approve_bundle(
+        session,
+        action_kind="reproducibility_bundle_build",
+        target_ref="default:run-2026-06-20-attention-replication",
+    )
+    built = await builder.build("default", [ids["run_id"]], tmp_path, approval_id=approval.id)
+    bundle_dir = Path(built.bundle_dir)
+
+    outside_file = tmp_path / "outside-secret.txt"
+    outside_file.write_text("top secret", encoding="utf-8")
+    outside_hash = file_content_hash(outside_file)
+
+    symlink_artifact = bundle_dir / "artifacts" / "linked.txt"
+    symlink_artifact.symlink_to(outside_file)
+
+    manifest_path = bundle_dir / "manifest.json"
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["artifacts"].append({"path": "linked.txt", "content_hash": outside_hash, "size": 10})
+    manifest_data["artifacts"].append({"path": "../../../../outside-secret.txt", "content_hash": outside_hash, "size": 10})
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    verification = await ManifestVerifier(session).verify(bundle_dir)
+    assert verification.ok is False
+    assert "linked.txt" in verification.hash_mismatches
+    assert "../../../../outside-secret.txt" in verification.hash_mismatches
+
+    # API routes reject traversal project_id / bundle_id with HTTP 400.
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HYDRALAB_PROJECT_ROOT", str(tmp_path))
+    with TestClient(create_app()) as client:
+        bad_verify = client.get("/api/reproducibility/bundles/bundle-1/verify", params={"project_id": "../escape"})
+        assert bad_verify.status_code == 400
+        bad_verify_dot = client.get("/api/reproducibility/bundles/..%5Cescape/verify", params={"project_id": "default"})
+        assert bad_verify_dot.status_code == 400
+        bad_report = client.post(
+            "/api/reproducibility/bundles/bundle-1/report",
+            json={"project_id": "../escape"},
+        )
+        assert bad_report.status_code == 400

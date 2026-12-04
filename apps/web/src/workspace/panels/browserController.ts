@@ -1,4 +1,4 @@
-import { api, type ApiClient } from "../../lib/api";
+import { api, type ApiClient, type BrowserEventRecord } from "../../lib/api";
 
 export type BrowserMode = { id: "passive" | "copilot"; label: string; enabled: boolean };
 export type BrowserPermissionState = "ask" | "allow_for_task" | "always_allow_host" | "blocked";
@@ -136,6 +136,44 @@ export function startAutonomousBrowserRun(
 
 export function stopAutonomousBrowserRun(runId: string, client: ApiClient = api): Promise<{ run: BrowserRunRecord }> {
   return client.post<{ run: BrowserRunRecord }>(`/api/browser/autonomous-runs/${encodeURIComponent(runId)}/cancel`, {});
+}
+
+export type BrowserPanelLoadResult = {
+  events: BrowserEventRecord[];
+  actions: BrowserActionLogEntry[];
+  runs: BrowserRunRecord[];
+  error: Error | null;
+  permissionDenied: boolean;
+};
+
+export async function loadBrowserPanelData(
+  projectId: string,
+  client: ApiClient = api,
+): Promise<BrowserPanelLoadResult> {
+  const [ledgerResult, logResult, runListResult] = await Promise.allSettled([
+    client.get<{ events: BrowserEventRecord[] }>(`/api/browser/ledger?project_id=${encodeURIComponent(projectId)}`),
+    listBrowserActionLog(projectId, client),
+    listAutonomousBrowserRuns(projectId, client),
+  ]);
+
+  const events = ledgerResult.status === "fulfilled" ? ledgerResult.value.events : [];
+  const actions = logResult.status === "fulfilled" ? logResult.value.actions : [];
+  const runs = runListResult.status === "fulfilled" ? runListResult.value.runs : [];
+
+  const panelFailure =
+    logResult.status === "rejected"
+      ? logResult.reason
+      : runListResult.status === "rejected"
+        ? runListResult.reason
+        : null;
+
+  if (panelFailure !== null) {
+    const err = panelFailure instanceof Error ? panelFailure : new Error(String(panelFailure));
+    const permissionDenied = "kind" in err && (err as { kind?: string }).kind === "permission-denied";
+    return { events, actions, runs, error: err, permissionDenied };
+  }
+
+  return { events, actions, runs, error: null, permissionDenied: false };
 }
 
 export function setBrowserHostPermission(

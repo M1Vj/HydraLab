@@ -264,3 +264,7 @@ async def test_update_apply_without_policy_never_mutates_provider_policy_or_sett
     assert _json_table((await session.exec(select(ProviderSettings))).all()) == before_providers
     assert _json_table((await session.exec(select(AgentModePolicy))).all()) == before_policies
     assert json.dumps({key: settings[key] for key in ("providers", "skills", "assistant")}, sort_keys=True) == before_settings
+
+
+def test_updater_current_version_reads_hydralab_distribution():
+    assert updater_current_version() == "1.0.0"

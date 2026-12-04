@@ -9,6 +9,7 @@ import {
   listBrowserActions,
   listBrowserActionLog,
   listAutonomousBrowserRuns,
+  loadBrowserPanelData,
   startAutonomousBrowserRun,
   stopAutonomousBrowserRun,
   setBrowserHostPermission,
@@ -131,6 +132,29 @@ describe("browser controller requests", () => {
     const client = createApiClient("/api", 100);
     const result = await listAutonomousBrowserRuns("default", client);
     expect(result.runs[0].recipe).toBe("autonomous-browser-research");
+  });
+
+  test("decouples ledger 401/403 failure from action-log and autonomous-run loading", async () => {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/api/browser/ledger")) {
+        return jsonResponse({ detail: "Missing browser bridge token" }, 401);
+      }
+      if (url.includes("/api/browser/action-log")) {
+        return jsonResponse({ actions: [logEntry()] });
+      }
+      if (url.includes("/api/browser/autonomous-runs")) {
+        return jsonResponse({ runs: [runRecord()] });
+      }
+      return jsonResponse({}, 404);
+    };
+    const client = createApiClient("/api", 100);
+    const loaded = await loadBrowserPanelData("default", client);
+    expect(loaded.error).toBeNull();
+    expect(loaded.permissionDenied).toBe(false);
+    expect(loaded.events).toEqual([]);
+    expect(loaded.actions).toHaveLength(1);
+    expect(loaded.runs).toHaveLength(1);
   });
 });
 

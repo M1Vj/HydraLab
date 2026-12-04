@@ -246,3 +246,25 @@ def test_hl_export_05_restore_reopens_and_rebuilds_index(tmp_path, monkeypatch):
 def test_export_options_lists_citation_formats():
     options = export_options()
     assert set(options["citation_formats"]) == {"bibtex", "csl", "ris"}
+
+
+def test_api_export_zip_scrubs_secrets_from_notes_and_metadata(tmp_path, monkeypatch):
+    secret = "sk-proj-testsecret1234567890abcdef"
+    client = _client(tmp_path, monkeypatch)
+    created = client.post(
+        "/api/notes",
+        json={"title": "API Key Note", "body": f"Do not leak {secret} in exports."},
+    )
+    assert created.status_code == 200
+
+    response = client.post("/api/export")
+    assert response.status_code == 200
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    note_files = [name for name in archive.namelist() if name.startswith("notes/")]
+    assert note_files
+    note_text = archive.read(note_files[0]).decode("utf-8")
+    metadata_text = archive.read("metadata.json").decode("utf-8")
+    assert secret not in note_text
+    assert secret not in metadata_text
+    assert "[REDACTED-SECRET]" in note_text
+    assert "[REDACTED-SECRET]" in metadata_text

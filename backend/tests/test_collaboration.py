@@ -509,3 +509,92 @@ def test_hl_core_83_websocket_revoked_idle_socket_is_closed_by_server(tmp_path, 
                 json={"project_id": "transformer-survey"},
             )
             websocket.receive_text()
+
+
+def _invite_and_authenticate(client: TestClient, project_id: str, display_name: str, permission: str) -> str:
+    invite = client.post(
+        "/api/collaboration/invites",
+        json={"project_id": project_id, "display_name": display_name, "permission": permission},
+    ).json()
+    auth = client.post(
+        "/api/collaboration/authenticate",
+        json={"project_id": project_id, "invite_token": invite["invite_token"]},
+    ).json()
+    return auth["session_token"]
+
+
+def test_websocket_rbac_blocks_read_and_comment_document_mutations(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+    project_id = "transformer-survey"
+    client.post(
+        "/api/collaboration/settings",
+        json={"project_id": project_id, "enabled": True, "sync_server_url": "wss://lab.local:8443"},
+    )
+    read_token = _invite_and_authenticate(client, project_id, "Reader", "read")
+    comment_token = _invite_and_authenticate(client, project_id, "Commenter", "comment")
+    edit_token = _invite_and_authenticate(client, project_id, "Editor", "edit")
+
+    # Read collaborator: awareness allowed, comment & document-update & raw text rejected.
+    with client.websocket_connect(
+        f"/api/collaboration/ws/{project_id}/notes%2Frbac.md?token={read_token}",
+        headers=_WS_ORIGIN,
+    ) as ws:
+        assert ws.receive_json()["type"] == "presence"
+        awareness = json.dumps({"type": "awareness", "cursor": 3})
+        ws.send_text(awareness)
+        assert ws.receive_text() == awareness
+
+        ws.send_text(json.dumps({"type": "document-update", "update": "AQID"}))
+        err = ws.receive_json()
+        assert err == {"type": "error", "detail": "edit permission required"}
+
+        ws.send_text("raw unauthorized mutation")
+        err2 = ws.receive_json()
+        assert err2 == {"type": "error", "detail": "edit permission required"}
+
+        ws.send_text(json.dumps({"type": "comment", "text": "read cannot comment"}))
+        err3 = ws.receive_json()
+        assert err3 == {"type": "error", "detail": "comment permission required"}
+
+    # Comment collaborator: comment & presence allowed, document-update rejected.
+    with client.websocket_connect(
+        f"/api/collaboration/ws/{project_id}/notes%2Frbac.md?token={comment_token}",
+        headers=_WS_ORIGIN,
+    ) as ws:
+        assert ws.receive_json()["type"] == "presence"
+        comment_frame = json.dumps({"type": "comment", "text": "looks good"})
+        ws.send_text(comment_frame)
+        assert ws.receive_text() == comment_frame
+
+        ws.send_text(json.dumps({"type": "document-update", "update": "BAUG"}))
+        err = ws.receive_json()
+        assert err == {"type": "error", "detail": "edit permission required"}
+
+    # Edit collaborator: verify nothing was persisted by read/comment, and edit works + persists.
+    edit_url = f"/api/collaboration/ws/{project_id}/notes%2Frbac.md?token={edit_token}"
+    edit_update = json.dumps({"type": "document-update", "update": "BwgJ"})
+    with client.websocket_connect(edit_url, headers=_WS_ORIGIN) as ws:
+        assert ws.receive_json()["type"] == "presence"
+        ws.send_text(edit_update)
+        assert ws.receive_text() == edit_update
+
+    with client.websocket_connect(edit_url, headers=_WS_ORIGIN) as ws:
+        assert ws.receive_json()["type"] == "presence"
+        replayed = ws.receive_json()
+        assert replayed == {"type": "document-update", "update": "BwgJ"}
+
+
+@pytest.mark.parametrize("origin", ["http://127.0.0.1:8765", "http://localhost:8770", "tauri://localhost"])
+def test_websocket_accepts_packaged_backend_and_tauri_origins(tmp_path, monkeypatch, origin):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+    token, _cid = _enable_and_authenticate(client, "transformer-survey")
+
+    with client.websocket_connect(
+        f"/api/collaboration/ws/transformer-survey/notes%2Fpackaged.md?token={token}",
+        headers={"origin": origin},
+    ) as ws:
+        presence = ws.receive_json()
+        assert presence["type"] == "presence"
+        assert presence["sync_state"] == "synced"
