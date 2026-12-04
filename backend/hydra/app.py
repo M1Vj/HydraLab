@@ -1556,7 +1556,8 @@ def create_app() -> FastAPI:
                         parsed = json.loads(message)
                     except (TypeError, ValueError):
                         parsed = None
-                    frame_type = parsed.get("type") if isinstance(parsed, dict) else None
+                    raw_frame_type = parsed.get("type") if isinstance(parsed, dict) else None
+                    frame_type = raw_frame_type if isinstance(raw_frame_type, str) else None
                     if frame_type in {"presence", "awareness"}:
                         pass
                     elif frame_type == "comment":
@@ -3827,7 +3828,8 @@ def create_app() -> FastAPI:
             # Notes
             notes = await repo.search_notes(project_id=project_id)
             for note in notes:
-                safe_title = "".join(c for c in note["title"] if c.isalnum() or c in (" ", "_", "-")).rstrip()
+                scrubbed_title = scrub_secret_text(note["title"])
+                safe_title = "".join(c for c in scrubbed_title if c.isalnum() or c in (" ", "_", "-")).rstrip()
                 if not safe_title:
                     safe_title = f"note_{note['id']}"
                 filename = f"notes/{safe_title}.md"

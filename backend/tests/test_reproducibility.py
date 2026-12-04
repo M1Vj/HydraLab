@@ -440,3 +440,73 @@ async def test_reproducibility_rejects_path_traversal_and_symlink_artifacts(sess
             json={"project_id": "../escape"},
         )
         assert bad_report.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_reproducibility_bundle_and_ledger_collect_labeled_experiment_run_under_fk(tmp_path):
+    import subprocess
+    import sys
+    from hydra.compute.registry import ComputeRegistry
+    from hydra.database.session import _install_sqlite_pragmas
+    from hydra.experiments.runner import ExperimentRunner
+
+    fk_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False, future=True)
+    _install_sqlite_pragmas(fk_engine)
+    async with fk_engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    fk_maker = sessionmaker(fk_engine, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with fk_maker() as fk_session:
+            _seed_project(tmp_path)
+            subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+
+            registry = ComputeRegistry(fk_session)
+            local = await registry.ensure_seeded()
+            runner = ExperimentRunner(fk_session, workspace_root=tmp_path)
+            await runner.gate.enable_execution("default")
+            proposal = await runner.create_run(
+                project_id="default",
+                backend_id=local.id,
+                label="labeled-exp-run",
+                config={
+                    "argv": [sys.executable, "-c", "print('ok-repro')"],
+                    "accept_unconfined": True,
+                },
+            )
+            assert proposal.approval_id is not None
+            await runner.approve_run(proposal.run.id)
+            started = await runner.start_run(proposal.run.id)
+            assert started.checkpoint_ref is not None
+
+            bundle_approval = await _approve_bundle(
+                fk_session,
+                action_kind="reproducibility_bundle_build",
+                target_ref=f"default:{started.id}",
+            )
+            built = await ReproducibilityBundleBuilder(
+                fk_session, clock=lambda: "2026-06-20T00:00:00+00:00"
+            ).build(
+                "default",
+                [started.id],
+                tmp_path,
+                approval_id=bundle_approval.id,
+            )
+            assert built.status == "created"
+            assert built.manifest is not None
+            assert proposal.approval_id in built.manifest.approvals
+            assert started.checkpoint_ref in built.manifest.checkpoints
+
+            ledger_data = json.loads((Path(built.bundle_dir) / "ledger.json").read_text(encoding="utf-8"))
+            assert len(ledger_data["runs"]) == 1
+            run_ledger = ledger_data["runs"][0]
+            assert run_ledger["run_id"] == started.id
+            assert any(item["id"] == proposal.approval_id for item in run_ledger["approvals"])
+            assert any(item["id"] == started.checkpoint_ref for item in run_ledger["checkpoints"])
+            assert any(item["target"] == started.id and item["action"] == "run_code" for item in run_ledger["entries"])
+    finally:
+        await fk_engine.dispose()

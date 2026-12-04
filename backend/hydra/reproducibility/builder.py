@@ -349,23 +349,56 @@ async def _collect_sources(session: AsyncSession, project_id: str) -> tuple[list
 
 
 async def _collect_approval_ids(session: AsyncSession, project_id: str, run_ids: list[str]) -> list[str]:
+    if not run_ids:
+        return []
+    from sqlalchemy import and_, or_
+
+    exp_rows = (
+        await session.exec(
+            select(ExperimentRun)
+            .where(ExperimentRun.project_id == project_id)
+            .where(ExperimentRun.id.in_(run_ids))
+        )
+    ).all()
+    exp_approval_ids = [row.approval_id for row in exp_rows if row.approval_id]
+    conditions = [
+        AgentApproval.run_id.in_(run_ids),
+        and_(AgentApproval.target_kind == "experiment_run", AgentApproval.target_ref.in_(run_ids)),
+    ]
+    if exp_approval_ids:
+        conditions.append(AgentApproval.id.in_(exp_approval_ids))
     result = await session.exec(
         select(AgentApproval)
         .where(AgentApproval.project_id == project_id)
-        .where(AgentApproval.run_id.in_(run_ids))
-        .order_by(AgentApproval.created_at.asc())
+        .where(or_(*conditions))
+        .order_by(AgentApproval.created_at.asc(), AgentApproval.id.asc())
     )
-    return [row.id for row in result.all()]
+    return list(dict.fromkeys(row.id for row in result.all()))
 
 
 async def _collect_checkpoint_ids(session: AsyncSession, project_id: str, run_ids: list[str]) -> list[str]:
+    if not run_ids:
+        return []
+    from sqlalchemy import or_
+
+    exp_rows = (
+        await session.exec(
+            select(ExperimentRun)
+            .where(ExperimentRun.project_id == project_id)
+            .where(ExperimentRun.id.in_(run_ids))
+        )
+    ).all()
+    exp_checkpoint_ids = [row.checkpoint_ref for row in exp_rows if row.checkpoint_ref]
+    conditions = [AgentCheckpoint.run_id.in_(run_ids)]
+    if exp_checkpoint_ids:
+        conditions.append(AgentCheckpoint.id.in_(exp_checkpoint_ids))
     result = await session.exec(
         select(AgentCheckpoint)
         .where(AgentCheckpoint.project_id == project_id)
-        .where(AgentCheckpoint.run_id.in_(run_ids))
-        .order_by(AgentCheckpoint.created_at.asc())
+        .where(or_(*conditions))
+        .order_by(AgentCheckpoint.created_at.asc(), AgentCheckpoint.id.asc())
     )
-    return [row.id for row in result.all()]
+    return list(dict.fromkeys(row.id for row in result.all()))
 
 
 async def _collect_evaluation(session: AsyncSession, run_ids: list[str]) -> list[dict[str, Any]]:

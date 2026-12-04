@@ -369,6 +369,6 @@ class ExperimentRunner:
             actor=run.requested_by,
             action=action,
             risk_level="high",
-            target=run.label or run.id,
+            target=run.id,
             approval_state=state,
         )

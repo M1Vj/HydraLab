@@ -576,3 +576,45 @@ def test_start_autonomous_browser_run_always_closes_driver_on_error(tmp_path: Pa
         )
         assert res.status_code == 500
     assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_playwright_browser_driver_close_handles_partial_init_and_browser_close_error():
+    from hydra.browser_automation.driver import PlaywrightBrowserResearchDriver
+
+    # Partial initialization: _browser is None, _playwright is active
+    stopped_partial = []
+
+    class FakePlaywright:
+        def __init__(self, log):
+            self._log = log
+
+        async def stop(self) -> None:
+            self._log.append("stopped")
+
+    partial_driver = PlaywrightBrowserResearchDriver(headless=True)
+    partial_driver._playwright = FakePlaywright(stopped_partial)
+    partial_driver._contexts["t1"] = object()
+    await partial_driver.close()
+    assert stopped_partial == ["stopped"]
+    assert partial_driver._browser is None
+    assert partial_driver._playwright is None
+    assert partial_driver._contexts == {}
+
+    # _browser.close() raises: _playwright.stop() must still execute and state must clear
+    stopped_error = []
+
+    class FailingBrowser:
+        async def close(self) -> None:
+            raise RuntimeError("browser close boom")
+
+    error_driver = PlaywrightBrowserResearchDriver(headless=True)
+    error_driver._browser = FailingBrowser()
+    error_driver._playwright = FakePlaywright(stopped_error)
+    error_driver._contexts["t2"] = object()
+    with pytest.raises(RuntimeError, match="browser close boom"):
+        await error_driver.close()
+    assert stopped_error == ["stopped"]
+    assert error_driver._browser is None
+    assert error_driver._playwright is None
+    assert error_driver._contexts == {}

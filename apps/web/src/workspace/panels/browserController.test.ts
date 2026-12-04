@@ -156,6 +156,45 @@ describe("browser controller requests", () => {
     expect(loaded.actions).toHaveLength(1);
     expect(loaded.runs).toHaveLength(1);
   });
+
+  test("surfaces permission-denied and 500 errors when action-log or autonomous-runs fail", async () => {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/api/browser/ledger")) {
+        return jsonResponse({ events: [] });
+      }
+      if (url.includes("/api/browser/action-log")) {
+        return jsonResponse({ detail: "Forbidden browser bridge origin" }, 403);
+      }
+      if (url.includes("/api/browser/autonomous-runs")) {
+        return jsonResponse({ runs: [runRecord()] });
+      }
+      return jsonResponse({}, 404);
+    };
+    const client = createApiClient("/api", 100);
+    const forbidden = await loadBrowserPanelData("default", client);
+    expect(forbidden.error).not.toBeNull();
+    expect(forbidden.permissionDenied).toBe(true);
+    expect(forbidden.runs).toHaveLength(1);
+
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/api/browser/ledger")) {
+        return jsonResponse({ events: [] });
+      }
+      if (url.includes("/api/browser/action-log")) {
+        return jsonResponse({ actions: [logEntry()] });
+      }
+      if (url.includes("/api/browser/autonomous-runs")) {
+        return jsonResponse({ detail: "Internal error" }, 500);
+      }
+      return jsonResponse({}, 404);
+    };
+    const serverErr = await loadBrowserPanelData("default", client);
+    expect(serverErr.error).not.toBeNull();
+    expect(serverErr.permissionDenied).toBe(false);
+    expect(serverErr.actions).toHaveLength(1);
+  });
 });
 
 function logEntry(overrides: Partial<BrowserActionLogEntry> = {}): BrowserActionLogEntry {
