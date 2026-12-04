@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Play, RefreshCcw, ShieldCheck, Square } from "lucide-react";
-import { api, type BrowserEventRecord } from "../../lib/api";
+import { type BrowserEventRecord } from "../../lib/api";
 import type { PanelComponentProps } from "../panelRegistry";
 import { EmptyState, FailureState, LoadingState, PanelScaffold } from "./PanelState";
 import {
@@ -8,8 +8,7 @@ import {
   browserActionLogState,
   browserRunState,
   groupBrowserTabs,
-  listAutonomousBrowserRuns,
-  listBrowserActionLog,
+  loadBrowserPanelData,
   setBrowserHostPermission,
   startAutonomousBrowserRun,
   stopAutonomousBrowserRun,
@@ -64,18 +63,12 @@ export function BrowserPanel({ config, announce }: PanelComponentProps) {
     setError(null);
     setPermissionDenied(false);
     try {
-      const [ledger, log, runList] = await Promise.all([
-        api.get<{ events: BrowserEventRecord[] }>(`/api/browser/ledger?project_id=${PROJECT_ID}`),
-        listBrowserActionLog(PROJECT_ID),
-        listAutonomousBrowserRuns(PROJECT_ID),
-      ]);
-      setEvents(ledger.events);
-      setActions(log.actions);
-      setRuns(runList.runs);
-    } catch (caught) {
-      const err = caught instanceof Error ? caught : new Error(String(caught));
-      setError(err);
-      setPermissionDenied("kind" in err && (err as { kind?: string }).kind === "permission-denied");
+      const data = await loadBrowserPanelData(PROJECT_ID);
+      setEvents(data.events);
+      setActions(data.actions);
+      setRuns(data.runs);
+      setError(data.error);
+      setPermissionDenied(data.permissionDenied);
     } finally {
       setLoading(false);
     }

@@ -130,3 +130,29 @@ def test_merge_format_defaults_when_empty():
     fmt = merge_format({}, {})
     assert fmt.citation_style == "apa"
     assert fmt.page_size == "letter"
+
+
+def test_manuscript_format_rejects_path_traversal(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from hydra.app import create_app
+
+    defaults = global_defaults_from_settings(default_settings())
+    for bad in ("..", ".", "../escape", "a/b", "a\\b", "bad\x00name"):
+        with pytest.raises(ValueError):
+            resolve_manuscript_format(tmp_path, bad, defaults)
+
+    # Symlink escaping writing/manuscripts must also be rejected.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "paper.yaml").write_text("citation_style: ieee\n", encoding="utf-8")
+    manuscripts = tmp_path / "writing" / "manuscripts"
+    manuscripts.mkdir(parents=True)
+    (manuscripts / "linked").symlink_to(outside)
+    with pytest.raises(ValueError):
+        resolve_manuscript_format(tmp_path, "linked", defaults)
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HYDRALAB_PROJECT_ROOT", str(tmp_path))
+    with TestClient(create_app()) as client:
+        res = client.get("/api/writing/manuscripts/..%5Cescape/format")
+        assert res.status_code == 400

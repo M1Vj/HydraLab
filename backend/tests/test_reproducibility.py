@@ -384,3 +384,129 @@ async def test_untrusted_content_does_not_auto_promote_without_trust_decision_fl
         item.get("decision") == "auto-applied" and item.get("source_trust") == "untrusted-external"
         for item in export.runs[0].trust_decisions
     )
+
+
+@pytest.mark.asyncio
+async def test_reproducibility_rejects_path_traversal_and_symlink_artifacts(session, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from hydra.app import create_app
+    from hydra.reproducibility.manifest import file_content_hash
+
+    _seed_project(tmp_path)
+    ids = await _seed_records(session)
+    builder = ReproducibilityBundleBuilder(session, clock=lambda: "2026-06-20T00:00:00+00:00")
+
+    for bad_project in ("..", ".", "../escape", "a/b", "a\\b", "bad\x00id"):
+        with pytest.raises(ValueError, match="invalid project_id"):
+            await builder.build(bad_project, [ids["run_id"]], tmp_path)
+
+    # Create a valid bundle and tamper with its artifacts to test verifier confinement.
+    approval = await _approve_bundle(
+        session,
+        action_kind="reproducibility_bundle_build",
+        target_ref="default:run-2026-06-20-attention-replication",
+    )
+    built = await builder.build("default", [ids["run_id"]], tmp_path, approval_id=approval.id)
+    bundle_dir = Path(built.bundle_dir)
+
+    outside_file = tmp_path / "outside-secret.txt"
+    outside_file.write_text("top secret", encoding="utf-8")
+    outside_hash = file_content_hash(outside_file)
+
+    symlink_artifact = bundle_dir / "artifacts" / "linked.txt"
+    symlink_artifact.symlink_to(outside_file)
+
+    manifest_path = bundle_dir / "manifest.json"
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["artifacts"].append({"path": "linked.txt", "content_hash": outside_hash, "size": 10})
+    manifest_data["artifacts"].append({"path": "../../../../outside-secret.txt", "content_hash": outside_hash, "size": 10})
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    verification = await ManifestVerifier(session).verify(bundle_dir)
+    assert verification.ok is False
+    assert "linked.txt" in verification.hash_mismatches
+    assert "../../../../outside-secret.txt" in verification.hash_mismatches
+
+    # API routes reject traversal project_id / bundle_id with HTTP 400.
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HYDRALAB_PROJECT_ROOT", str(tmp_path))
+    with TestClient(create_app()) as client:
+        bad_verify = client.get("/api/reproducibility/bundles/bundle-1/verify", params={"project_id": "../escape"})
+        assert bad_verify.status_code == 400
+        bad_verify_dot = client.get("/api/reproducibility/bundles/..%5Cescape/verify", params={"project_id": "default"})
+        assert bad_verify_dot.status_code == 400
+        bad_report = client.post(
+            "/api/reproducibility/bundles/bundle-1/report",
+            json={"project_id": "../escape"},
+        )
+        assert bad_report.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_reproducibility_bundle_and_ledger_collect_labeled_experiment_run_under_fk(tmp_path):
+    import subprocess
+    import sys
+    from hydra.compute.registry import ComputeRegistry
+    from hydra.database.session import _install_sqlite_pragmas
+    from hydra.experiments.runner import ExperimentRunner
+
+    fk_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False, future=True)
+    _install_sqlite_pragmas(fk_engine)
+    async with fk_engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    fk_maker = sessionmaker(fk_engine, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with fk_maker() as fk_session:
+            _seed_project(tmp_path)
+            subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+
+            registry = ComputeRegistry(fk_session)
+            local = await registry.ensure_seeded()
+            runner = ExperimentRunner(fk_session, workspace_root=tmp_path)
+            await runner.gate.enable_execution("default")
+            proposal = await runner.create_run(
+                project_id="default",
+                backend_id=local.id,
+                label="labeled-exp-run",
+                config={
+                    "argv": [sys.executable, "-c", "print('ok-repro')"],
+                    "accept_unconfined": True,
+                },
+            )
+            assert proposal.approval_id is not None
+            await runner.approve_run(proposal.run.id)
+            started = await runner.start_run(proposal.run.id)
+            assert started.checkpoint_ref is not None
+
+            bundle_approval = await _approve_bundle(
+                fk_session,
+                action_kind="reproducibility_bundle_build",
+                target_ref=f"default:{started.id}",
+            )
+            built = await ReproducibilityBundleBuilder(
+                fk_session, clock=lambda: "2026-06-20T00:00:00+00:00"
+            ).build(
+                "default",
+                [started.id],
+                tmp_path,
+                approval_id=bundle_approval.id,
+            )
+            assert built.status == "created"
+            assert built.manifest is not None
+            assert proposal.approval_id in built.manifest.approvals
+            assert started.checkpoint_ref in built.manifest.checkpoints
+
+            ledger_data = json.loads((Path(built.bundle_dir) / "ledger.json").read_text(encoding="utf-8"))
+            assert len(ledger_data["runs"]) == 1
+            run_ledger = ledger_data["runs"][0]
+            assert run_ledger["run_id"] == started.id
+            assert any(item["id"] == proposal.approval_id for item in run_ledger["approvals"])
+            assert any(item["id"] == started.checkpoint_ref for item in run_ledger["checkpoints"])
+            assert any(item["target"] == started.id and item["action"] == "run_code" for item in run_ledger["entries"])
+    finally:
+        await fk_engine.dispose()

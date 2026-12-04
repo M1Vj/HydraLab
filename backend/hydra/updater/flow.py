@@ -92,7 +92,7 @@ def updater_current_version() -> str:
     try:
         from importlib.metadata import version
 
-        return version("hydra-research-assistant")
+        return version("hydralab")
     except Exception:
         return "0.0.0"
 

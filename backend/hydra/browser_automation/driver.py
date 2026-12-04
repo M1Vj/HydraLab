@@ -121,7 +121,14 @@ class PlaywrightBrowserResearchDriver:
             await context.close()  # type: ignore[attr-defined]
 
     async def close(self) -> None:
-        if self._browser is not None:
-            await self._browser.close()
-        if self._playwright is not None:
-            await self._playwright.stop()
+        try:
+            if self._browser is not None:
+                await self._browser.close()
+        finally:
+            self._browser = None
+            self._contexts.clear()
+            if self._playwright is not None:
+                try:
+                    await self._playwright.stop()
+                finally:
+                    self._playwright = None

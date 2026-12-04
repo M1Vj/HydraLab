@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 
 [[package]]
@@ -397,7 +397,6 @@ dependencies = [
     { name = "keyring" },
     { name = "pydantic" },
     { name = "pypdf" },
-    { name = "pytest-asyncio" },
     { name = "python-docx" },
     { name = "python-multipart" },
     { name = "rispy" },
@@ -414,6 +413,7 @@ browser = [
 dev = [
     { name = "playwright" },
     { name = "pytest" },
+    { name = "pytest-asyncio" },
 ]
 
 [package.metadata]
@@ -431,7 +431,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.8.0,<3" },
     { name = "pypdf", specifier = ">=6.13.3,<7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3,<10" },
-    { name = "pytest-asyncio", specifier = ">=1.4.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.4.0" },
     { name = "python-docx", specifier = ">=1.1.2" },
     { name = "python-multipart", specifier = ">=0.0.30,<1" },
     { name = "rispy", specifier = ">=0.10.0" },

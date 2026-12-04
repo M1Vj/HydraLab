@@ -6,11 +6,18 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import and_, or_
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from hydra.autonomy.audit import AuditLedger
-from hydra.database.models import AgentApproval, AgentCheckpoint, AgentRun
+from hydra.database.models import (
+    AgentApproval,
+    AgentAuditLedgerEntry,
+    AgentCheckpoint,
+    AgentRun,
+    ExperimentRun,
+)
 
 
 @dataclass(frozen=True)
@@ -44,9 +51,12 @@ async def export_run_ledger(session: AsyncSession, *, project_id: str, run_ids: 
     runs: list[RunLedgerExport] = []
     ledger = AuditLedger(session)
     for run_id in run_ids:
-        entries = [_entry(row) for row in await ledger.list(project_id=project_id, run_id=run_id)]
-        approvals = await _approvals(session, project_id=project_id, run_id=run_id)
-        checkpoints = await _checkpoints(session, project_id=project_id, run_id=run_id)
+        exp_run = await session.get(ExperimentRun, run_id)
+        if exp_run is not None and exp_run.project_id != project_id:
+            exp_run = None
+        entries = await _entries(session, ledger, project_id=project_id, run_id=run_id, exp_run=exp_run)
+        approvals = await _approvals(session, project_id=project_id, run_id=run_id, exp_run=exp_run)
+        checkpoints = await _checkpoints(session, project_id=project_id, run_id=run_id, exp_run=exp_run)
         run = await session.get(AgentRun, run_id)
         runs.append(
             RunLedgerExport(
@@ -58,6 +68,34 @@ async def export_run_ledger(session: AsyncSession, *, project_id: str, run_ids: 
             )
         )
     return LedgerExport(project_id=project_id, runs=runs)
+
+
+async def _entries(
+    session: AsyncSession,
+    ledger: AuditLedger,
+    *,
+    project_id: str,
+    run_id: str,
+    exp_run: ExperimentRun | None = None,
+) -> list[dict[str, Any]]:
+    rows = list(await ledger.list(project_id=project_id, run_id=run_id))
+    if exp_run is not None:
+        exp_entries = (
+            await session.exec(
+                select(AgentAuditLedgerEntry)
+                .where(AgentAuditLedgerEntry.project_id == project_id)
+                .where(AgentAuditLedgerEntry.run_id.is_(None))
+                .where(AgentAuditLedgerEntry.target == run_id)
+                .order_by(AgentAuditLedgerEntry.created_at.asc(), AgentAuditLedgerEntry.id.asc())
+            )
+        ).all()
+        seen = {row.id for row in rows}
+        for row in exp_entries:
+            if row.id not in seen:
+                rows.append(row)
+                seen.add(row.id)
+        rows.sort(key=lambda row: (row.created_at, row.id))
+    return [_entry(row) for row in rows]
 
 
 def _entry(row: Any) -> dict[str, Any]:
@@ -74,13 +112,30 @@ def _entry(row: Any) -> dict[str, Any]:
     }
 
 
-async def _approvals(session: AsyncSession, *, project_id: str, run_id: str) -> list[dict[str, Any]]:
+async def _approvals(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    run_id: str,
+    exp_run: ExperimentRun | None = None,
+) -> list[dict[str, Any]]:
+    conditions = [AgentApproval.run_id == run_id]
+    if exp_run is not None:
+        conditions.append(and_(AgentApproval.target_kind == "experiment_run", AgentApproval.target_ref == run_id))
+        if exp_run.approval_id:
+            conditions.append(AgentApproval.id == exp_run.approval_id)
     result = await session.exec(
         select(AgentApproval)
         .where(AgentApproval.project_id == project_id)
-        .where(AgentApproval.run_id == run_id)
-        .order_by(AgentApproval.created_at.asc())
+        .where(or_(*conditions))
+        .order_by(AgentApproval.created_at.asc(), AgentApproval.id.asc())
     )
+    seen: set[str] = set()
+    rows = []
+    for row in result.all():
+        if row.id not in seen:
+            rows.append(row)
+            seen.add(row.id)
     return [
         {
             "id": row.id,
@@ -95,17 +150,32 @@ async def _approvals(session: AsyncSession, *, project_id: str, run_id: str) -> 
             "trust_origin": row.trust_origin,
             "created_at": row.created_at.isoformat(),
         }
-        for row in result.all()
+        for row in rows
     ]
 
 
-async def _checkpoints(session: AsyncSession, *, project_id: str, run_id: str) -> list[dict[str, Any]]:
+async def _checkpoints(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    run_id: str,
+    exp_run: ExperimentRun | None = None,
+) -> list[dict[str, Any]]:
+    conditions = [AgentCheckpoint.run_id == run_id]
+    if exp_run is not None and exp_run.checkpoint_ref:
+        conditions.append(AgentCheckpoint.id == exp_run.checkpoint_ref)
     result = await session.exec(
         select(AgentCheckpoint)
         .where(AgentCheckpoint.project_id == project_id)
-        .where(AgentCheckpoint.run_id == run_id)
-        .order_by(AgentCheckpoint.created_at.asc())
+        .where(or_(*conditions))
+        .order_by(AgentCheckpoint.created_at.asc(), AgentCheckpoint.id.asc())
     )
+    seen: set[str] = set()
+    rows = []
+    for row in result.all():
+        if row.id not in seen:
+            rows.append(row)
+            seen.add(row.id)
     return [
         {
             "id": row.id,
@@ -115,7 +185,7 @@ async def _checkpoints(session: AsyncSession, *, project_id: str, run_id: str) -
             "target": row.target,
             "created_at": row.created_at.isoformat(),
         }
-        for row in result.all()
+        for row in rows
     ]
 
 

@@ -16,11 +16,13 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from hydra.app import create_app
 from hydra.compute.registry import BackendNotSelectableError, ComputeRegistry
 from hydra.compute.sandbox import (
     LocalSandboxRunner,
@@ -31,7 +33,9 @@ from hydra.compute.sandbox import (
     is_secret_name,
 )
 from hydra.compute import sandbox as sandbox_module
+from hydra.database.models import AgentApproval
 from hydra.database.repository import Repository
+from hydra.database.session import _install_sqlite_pragmas
 from hydra.experiments import models as run_status
 from hydra.experiments.logs import RunLogStore, apply_cap
 from hydra.experiments.runner import ExperimentRunner, RunLifecycleError
@@ -53,6 +57,7 @@ def _unconfined_runner(policy: SandboxPolicy) -> LocalSandboxRunner:
 @pytest_asyncio.fixture
 async def engine():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False, future=True)
+    _install_sqlite_pragmas(engine)
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     yield engine
@@ -488,5 +493,114 @@ async def test_audit_ledger_records_run_lifecycle(session, tmp_path):
     proposal = await runner.create_run(project_id="p1", backend_id=local.id, config={"argv": [PY, "-c", "pass"], "accept_unconfined": True})
     await runner.approve_run(proposal.run.id)
     await runner.start_run(proposal.run.id)
-    entries = await runner.audit.list(project_id="p1", run_id=proposal.run.id)
-    assert any(e.approval_state == "applied" for e in entries)
+    entries = await runner.audit.list(project_id="p1")
+    assert any(e.approval_state == "applied" and e.target == proposal.run.id and e.run_id is None for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_experiment_approval_records_argv_and_rejects_override_without_consuming(session, tmp_path):
+    import json
+
+    _git_repo(tmp_path)
+    registry = ComputeRegistry(session)
+    local = await registry.ensure_seeded()
+    runner = ExperimentRunner(session, workspace_root=tmp_path)
+    await runner.gate.enable_execution("p1")
+
+    approved_argv = [PY, "-c", "print('##HYDRA_METRIC {\"ok\": 1}')"]
+    proposal = await runner.create_run(
+        project_id="p1",
+        backend_id=local.id,
+        config={"argv": approved_argv, "accept_unconfined": True},
+        label="argv-bound",
+    )
+    assert proposal.approval_id
+    approval = await session.get(AgentApproval, proposal.approval_id)
+    assert approval is not None
+    assert approval.run_id is None
+    payload = json.loads(approval.payload_json)
+    assert payload["experiment_run_id"] == proposal.run.id
+    assert payload["argv"] == approved_argv
+
+    await runner.approve_run(proposal.run.id)
+    with pytest.raises(RunLifecycleError, match="does not match approved"):
+        await runner.start_run(proposal.run.id, argv=[PY, "-c", "print('hijacked')"])
+
+    # Approval must remain unconsumed so the approved command can still run.
+    await session.refresh(approval)
+    assert approval.status == "approved"
+
+    run = await runner.start_run(proposal.run.id)
+    assert run.status == run_status.STATUS_SUCCEEDED
+    assert '"ok": 1' in run.metrics_json
+
+
+def test_experiment_api_e2e_create_approve_start_and_argv_binding_under_fk_on(tmp_path, monkeypatch):
+    project_root = tmp_path / "workspace"
+    _git_repo(project_root)
+    (project_root / "seed.txt").write_text("v1")
+    subprocess.run(["git", "add", "-A"], cwd=project_root, check=True)
+    subprocess.run(["git", "commit", "-qm", "seed"], cwd=project_root, check=True)
+
+    monkeypatch.setenv("HYDRA_HOME", str(project_root))
+
+    with TestClient(create_app()) as client:
+        backends = client.get("/api/compute/backends").json()["backends"]
+        local_id = next(b["id"] for b in backends if b["kind"] == "local_sandbox")
+
+        enabled = client.post(
+            "/api/experiments/execution/enable",
+            json={"project_id": "default", "enabled": True},
+        )
+        assert enabled.status_code == 200
+
+        approved_argv = [PY, "-c", "print('##HYDRA_METRIC {\"loss\": 0.12}')"]
+        created = client.post(
+            "/api/experiments/runs",
+            json={
+                "project_id": "default",
+                "backend_id": local_id,
+                "label": "e2e-fk-run",
+                "config": {"argv": approved_argv, "accept_unconfined": True},
+            },
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        run_id = body["run"]["id"]
+        assert body["approval_id"]
+
+        approved = client.post(f"/api/experiments/runs/{run_id}/approve", json={"decision": "approve"})
+        assert approved.status_code == 200
+
+        # Attempting to swap argv at start time must be rejected without consuming approval.
+        swapped = client.post(
+            f"/api/experiments/runs/{run_id}/start",
+            json={"argv": [PY, "-c", "print('swapped')"]},
+        )
+        assert swapped.status_code == 400
+        assert "does not match approved" in swapped.json()["detail"]
+
+        # Starting with the approved config succeeds under PRAGMA foreign_keys=ON.
+        started = client.post(f"/api/experiments/runs/{run_id}/start", json={})
+        assert started.status_code == 200, started.text
+        run_data = started.json()["run"]
+        assert run_data["status"] == run_status.STATUS_SUCCEEDED
+        assert run_data["checkpoint_ref"]
+        assert run_data["metrics"]["loss"] == 0.12
+
+        # A run created without argv in config cannot be started by supplying argv at /start.
+        no_argv_run = client.post(
+            "/api/experiments/runs",
+            json={
+                "project_id": "default",
+                "backend_id": local_id,
+                "label": "no-argv-run",
+                "config": {"accept_unconfined": True},
+            },
+        ).json()["run"]["id"]
+        assert client.post(f"/api/experiments/runs/{no_argv_run}/approve", json={"decision": "approve"}).status_code == 200
+        rejected = client.post(
+            f"/api/experiments/runs/{no_argv_run}/start",
+            json={"argv": [PY, "-c", "print('sneaky')"]},
+        )
+        assert rejected.status_code == 400

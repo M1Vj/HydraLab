@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 from typing import Optional
 
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -106,6 +107,9 @@ class ExperimentExecutionGate:
         every-mode high-risk set that can never auto-apply.
         """
 
+        config = json.loads(run.config_json or "{}")
+        raw_argv = config.get("argv") if isinstance(config, dict) else None
+        argv = list(raw_argv) if isinstance(raw_argv, list) and all(isinstance(part, str) for part in raw_argv) else []
         return GovernedAction(
             mode=mode,
             action_kind="run_code",
@@ -115,9 +119,14 @@ class ExperimentExecutionGate:
             justification_trust=run.justification_trust,
             high_risk_category="experiment_execution",
             full_access_enabled=full_access_enabled,
-            run_id=run.id,
+            run_id=None,
             project_id=run.project_id,
             summary=f"experiment run {run.label or run.id}",
             actor=run.requested_by,
-            payload={"backend_id": run.backend_id, "label": run.label},
+            payload={
+                "backend_id": run.backend_id,
+                "label": run.label,
+                "experiment_run_id": run.id,
+                "argv": argv,
+            },
         )
