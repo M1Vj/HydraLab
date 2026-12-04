@@ -134,9 +134,9 @@ def _skill_from_text(
 ) -> LoadedSkill:
     front_matter, body = parse_skill_file(text)
     reason = validate_skill(front_matter, body, expected_scope=expected_scope)
-    declared_id = str(front_matter.get("id") or "")
-    if anchor_id and declared_id and declared_id != anchor_id and reason is None:
-        reason = f"skill id mismatch: expected {anchor_id}, got {declared_id}"
+    declared_id = str(front_matter.get("id") or "").strip()
+    if anchor_id and declared_id != anchor_id and reason is None:
+        reason = f"skill id mismatch: expected {anchor_id}, got {declared_id or '<empty>'}"
     skill_id = anchor_id or declared_id or fallback_stem or path.stem
     enabled_default = bool(front_matter.get("enabled_by_default", False))
     return LoadedSkill(
@@ -242,7 +242,7 @@ def load_skill_registry(
                 continue
             skill = _skill_from_file(path, scope)
             entry = state.get(skill.id)
-            if entry and entry.get("text"):
+            if entry and "text" in entry and entry["text"] is not None:
                 skill = _skill_from_text(
                     str(entry["text"]),
                     path,
@@ -289,9 +289,9 @@ def edit_skill_text(
     """Persist an edited skill body/front matter. Returns a validation error or None."""
     front_matter, body = parse_skill_file(text)
     reason = validate_skill(front_matter, body, expected_scope=expected_scope)
-    declared_id = str(front_matter.get("id") or "")
-    if reason is None and declared_id and declared_id != skill_id:
-        reason = f"skill id mismatch: expected {skill_id}, got {declared_id}"
+    declared_id = str(front_matter.get("id") or "").strip()
+    if reason is None and declared_id != skill_id:
+        reason = f"skill id mismatch: expected {skill_id}, got {declared_id or '<empty>'}"
     state = load_skill_state(state_dir)
     entry = state.setdefault(skill_id, {})
     entry["text"] = text

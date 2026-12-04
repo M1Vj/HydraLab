@@ -144,6 +144,25 @@ async def test_h1_self_evolution_classifies_new_content_and_case_insensitive_pro
                 assert sym_rows[0].risk_class == REVIEW_REQUIRED
                 with pytest.raises(SelfEvolutionError, match="symlink|protected target"):
                     await svc.approve(sym_rows[0].change_id)
+
+                # Nonexistent directory + `..` traversal into a symlink must also be rejected
+                trav_rows = await svc.propose(
+                    project_id="default",
+                    run_id=None,
+                    trigger="user",
+                    changes=[
+                        ProposedChange(
+                            category="app_code",
+                            target_path="nonexistent/../notes/alias.md",
+                            unified_diff="@@ -1 +1 @@\n-a\n+b\n",
+                            new_content="# overwritten via traversal\n",
+                            test_plan=["pytest"],
+                        )
+                    ],
+                )
+                assert trav_rows[0].risk_class == REVIEW_REQUIRED
+                with pytest.raises(SelfEvolutionError, match="symlink|protected target"):
+                    await svc.approve(trav_rows[0].change_id)
     finally:
         await engine.dispose()
 
@@ -172,6 +191,7 @@ def test_h2_clean_exports_and_reproducibility_exclude_hydralab_internals(tmp_pat
     assert should_exclude(".hydralab/browser/default/snap.html", ExportOptions(include_browser_snapshots=True)) is False
     assert should_exclude(".hydralab/backups/backup-1.db", ExportOptions(include_browser_snapshots=True)) is True
     assert should_exclude(".hydralab/backups/.hydralab/browser/dump.db", ExportOptions(include_browser_snapshots=True)) is True
+    assert should_exclude(".hydralab/browser/../backups/backup-1.db", ExportOptions(include_browser_snapshots=True)) is True
     assert should_exclude(".HYDRALAB/hydralab.db", ExportOptions(include_browser_snapshots=True)) is True
     assert should_exclude(".hydralab/hydralab.db", ExportOptions(include_browser_snapshots=True)) is True
     assert should_exclude(".hydralab/credentials/openai.keychain-ref", ExportOptions(include_browser_snapshots=True)) is True
@@ -515,6 +535,26 @@ def test_m5_skills_registry_survives_malformed_yaml_and_id_change_edit(
         assert scalar_resp.status_code == 200
         assert "expected a list" in (scalar_resp.json()["validation_error"] or "")
 
+        # Empty id or empty text edits report validation_error and persist disabled state
+        empty_id_resp = client.put(
+            f"/api/skills/{builtin_id}",
+            json={
+                "text": (
+                    "---\nid: \"\"\nname: X\nversion: 1\nscope: builtin\n"
+                    "description: d\nenabled_by_default: false\nallowed_capabilities: []\n"
+                    "risk_level: low\nrequires_approval: false\ntags: []\n---\n"
+                    "# Purpose\n# When To Use\n# Inputs\n# Workflow\n# Outputs\n# Safety\n# References\n"
+                )
+            },
+        )
+        assert empty_id_resp.status_code == 200
+        assert "id mismatch" in (empty_id_resp.json()["validation_error"] or "")
+
+        empty_text_resp = client.put(f"/api/skills/{builtin_id}", json={"text": ""})
+        assert empty_text_resp.status_code == 200
+        assert empty_text_resp.json()["validation_error"]
+        assert empty_text_resp.json()["skill"]["disabled_reason"]
+
         # Malformed YAML edit also returns 200 + validation_error (not 500)
         bad_yaml = client.put(f"/api/skills/{builtin_id}", json={"text": "---\nid: [bad\n---\n"})
         assert bad_yaml.status_code == 200
@@ -524,3 +564,42 @@ def test_m5_skills_registry_survives_malformed_yaml_and_id_change_edit(
         restored = client.post(f"/api/skills/{builtin_id}/restore")
         assert restored.status_code == 200
         assert restored.json()["id"] == builtin_id
+
+
+@pytest.mark.asyncio
+async def test_m3_collaboration_rooms_buffers_peer_broadcasts_until_replay_flushes() -> None:
+    from hydra.collaboration.documents import CollaborationRooms
+
+    class _FakeSocket:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send_text(self, message: str) -> None:
+            self.sent.append(message)
+
+        async def send_json(self, payload: dict) -> None:
+            self.sent.append(json.dumps(payload, sort_keys=True))
+
+    rooms = CollaborationRooms()
+    sender = _FakeSocket()
+    joiner = _FakeSocket()
+    rooms.join("default", "notes/a.md", sender)
+    rooms.join("default", "notes/a.md", joiner, buffering=True)
+
+    # Peer broadcasts during joiner replay are buffered instead of sent concurrently
+    await rooms.broadcast("default", "notes/a.md", '{"type":"document-update","update":"live1"}', sender=sender)
+    assert joiner.sent == []
+
+    # Joiner finishes replay, then flushes buffered live updates in order
+    await rooms.send_json(joiner, {"type": "document-update", "update": "replay1"})
+    await rooms.flush_buffered(joiner)
+    assert len(joiner.sent) == 2
+    assert '"replay1"' in joiner.sent[0]
+    assert '"live1"' in joiner.sent[1]
+
+    # Subsequent broadcasts deliver immediately
+    await rooms.broadcast("default", "notes/a.md", '{"type":"document-update","update":"live2"}', sender=sender)
+    assert len(joiner.sent) == 3
+    assert '"live2"' in joiner.sent[2]
+    rooms.leave("default", "notes/a.md", joiner)
+    rooms.leave("default", "notes/a.md", sender)

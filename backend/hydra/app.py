@@ -1524,12 +1524,16 @@ def create_app() -> FastAPI:
         # idempotently).
         try:
             await websocket.accept()
-            _COLLAB_ROOMS.join(project_id, document_id, websocket)
+            # Join with buffering enabled BEFORE loading the replay log so live
+            # peer broadcasts are queued (never dropped and never sent
+            # concurrently with ASGI replay frames) until replay finishes.
+            _COLLAB_ROOMS.join(project_id, document_id, websocket, buffering=True)
             async with async_session_maker() as replay_session:
                 replay_log = await CollaborationDocumentStore(replay_session).load_updates(
                     project_id=project_id, document_id=document_id
                 )
-            await websocket.send_json(
+            await _COLLAB_ROOMS.send_json(
+                websocket,
                 {
                     "type": "presence",
                     "sync_state": "synced",
@@ -1540,13 +1544,17 @@ def create_app() -> FastAPI:
                         "display_name": connection.display_name,
                         "permission": connection.permission,
                     },
-                }
+                },
             )
             # Replay the persisted Yjs update log so a joining (or reconnecting,
             # or post-restart) client rebuilds the document's collaborative state
-            # before it starts editing.
+            # before receiving live room broadcasts.
             for update_b64 in replay_log:
-                await websocket.send_json({"type": "document-update", "update": update_b64})
+                await _COLLAB_ROOMS.send_json(
+                    websocket,
+                    {"type": "document-update", "update": update_b64},
+                )
+            await _COLLAB_ROOMS.flush_buffered(websocket)
             while connection.connected:
                 try:
                     message = await asyncio.wait_for(
@@ -1579,11 +1587,11 @@ def create_app() -> FastAPI:
                     pass
                 elif frame_type == "comment":
                     if connection.permission not in {"comment", "edit"}:
-                        await websocket.send_json({"type": "error", "detail": "comment permission required"})
+                        await _COLLAB_ROOMS.send_json(websocket, {"type": "error", "detail": "comment permission required"})
                         continue
                 else:
                     if connection.permission != "edit":
-                        await websocket.send_json({"type": "error", "detail": "edit permission required"})
+                        await _COLLAB_ROOMS.send_json(websocket, {"type": "error", "detail": "edit permission required"})
                         continue
                     if isinstance(parsed, dict) and frame_type == "document-update" and parsed.get("update"):
                         async with async_session_maker() as write_session:
@@ -1592,7 +1600,7 @@ def create_app() -> FastAPI:
                             )
                 # Echo (harmless idempotent apply for the sender) and fan out
                 # to every other socket editing this document.
-                await websocket.send_text(message)
+                await _COLLAB_ROOMS.send_text(websocket, message)
                 await _COLLAB_ROOMS.broadcast(project_id, document_id, message, sender=websocket)
         except WebSocketDisconnect:
             pass

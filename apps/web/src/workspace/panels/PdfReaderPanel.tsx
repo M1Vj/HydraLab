@@ -123,6 +123,7 @@ export function PdfReaderPanel({ config, announce }: PanelComponentProps) {
   }, [documentProxy, page, scale]);
 
   async function openPdf(file: File) {
+    const loadSeq = ++loadSeqRef.current;
     if (file.type && file.type !== "application/pdf") {
       setReaderState("failure");
       setError(new Error("Only local PDF files are accepted by this reader."));
@@ -131,7 +132,6 @@ export function PdfReaderPanel({ config, announce }: PanelComponentProps) {
     setReaderState("loading");
     setError(null);
     setDocumentTitle(file.name);
-    const loadSeq = ++loadSeqRef.current;
     try {
       const data = new Uint8Array(await file.arrayBuffer());
       if (!mountedRef.current || loadSeq !== loadSeqRef.current) return;

@@ -10,7 +10,7 @@ function toBase64(bytes: Uint8Array): string {
 
 function createFakeSocket() {
   const sent: string[] = [];
-  const listeners = new Map<string, Array<(event: Event) => void>>();
+  const listeners = new Map<string, Set<(event: Event) => void>>();
   const socket = {
     readyState: 1,
     send: (payload: string) => {
@@ -18,12 +18,16 @@ function createFakeSocket() {
     },
     addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
       if (typeof fn !== "function") return;
-      const list = listeners.get(type) ?? [];
-      list.push(fn);
-      listeners.set(type, list);
+      const set = listeners.get(type) ?? new Set();
+      set.add(fn);
+      listeners.set(type, set);
+    },
+    removeEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+      if (typeof fn !== "function") return;
+      listeners.get(type)?.delete(fn);
     },
     emit: (type: string, event: Partial<MessageEvent> = {}) => {
-      for (const fn of listeners.get(type) ?? []) {
+      for (const fn of Array.from(listeners.get(type) ?? [])) {
         fn(event as Event);
       }
     },
@@ -144,5 +148,76 @@ describe("HydraMarkdownEditor collaboration helpers", () => {
     expect(
       canPersistCollaborationDraft({ collaborationEnabled: true, permission: "edit", hydrated: true, isSaving: false }),
     ).toBe(true);
+  });
+
+  test("dispose() detaches listeners so async close/message after teardown never clobbers the next document", () => {
+    const clientDoc = new Y.Doc();
+    const { socket, sent } = createFakeSocket();
+    const states: string[] = [];
+    const hydratedStates: boolean[] = [];
+    const remoteDocs: string[] = [];
+
+    const dispose = attachCollaborationHandlers(clientDoc, socket, {
+      permission: "edit",
+      initialDraft: "Old Note A",
+      onRemoteDocument: (val) => remoteDocs.push(val),
+      onSyncState: (s) => states.push(s),
+      onHydrated: (ready) => hydratedStates.push(ready),
+    });
+
+    dispose();
+    // Simulate async browser close firing after effect cleanup on note switch
+    socket.emit("close");
+    socket.emit("error");
+    socket.emit("message", { data: JSON.stringify({ type: "presence", replay_count: 0 }) });
+    clientDoc.getText("markdown").insert(0, "should not send");
+
+    expect(remoteDocs).toEqual([]);
+    expect(hydratedStates).toEqual([]);
+    expect(states).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  test("ignores pre-presence broadcasts, peer presence frames, interleaved live updates, and blocks save on mid-replay disconnect", () => {
+    const doc1 = new Y.Doc();
+    doc1.getText("markdown").insert(0, "Part1 ");
+    const replay1 = Y.encodeStateAsUpdate(doc1);
+
+    const docLive = new Y.Doc();
+    docLive.getText("markdown").insert(0, "Live ");
+    const liveUpdate = Y.encodeStateAsUpdate(docLive);
+
+    const clientDoc = new Y.Doc();
+    const { socket } = createFakeSocket();
+    const hydratedStates: boolean[] = [];
+
+    attachCollaborationHandlers(clientDoc, socket, {
+      permission: "edit",
+      initialDraft: "Local fallback",
+      onRemoteDocument: () => {},
+      onSyncState: () => {},
+      onHydrated: (ready) => hydratedStates.push(ready),
+    });
+
+    // 1. Live peer update arriving BEFORE server presence must NOT mark hydrated
+    socket.emit("message", { data: JSON.stringify({ type: "document-update", update: toBase64(liveUpdate) }) });
+    expect(hydratedStates).toEqual([]);
+
+    // 2. Peer-relayed presence frame lacking numeric replay_count must NOT mark hydrated
+    socket.emit("message", { data: JSON.stringify({ type: "presence" }) });
+    expect(hydratedStates).toEqual([]);
+
+    // 3. Server handshake presence with replay_count: 2 starts replay
+    socket.emit("message", { data: JSON.stringify({ type: "presence", replay_count: 2 }) });
+    expect(hydratedStates).toEqual([]);
+
+    // 4. First tagged replay + an interleaved live broadcast (replay: false) still leave 1 replay pending
+    socket.emit("message", { data: JSON.stringify({ type: "document-update", update: toBase64(replay1), replay: true }) });
+    socket.emit("message", { data: JSON.stringify({ type: "document-update", update: toBase64(liveUpdate), replay: false }) });
+    expect(hydratedStates).toEqual([]);
+
+    // 5. Socket drops mid-replay before replay #2 arrives -> MUST remain unhydrated (never unlock partial disk overwrite!)
+    socket.emit("close");
+    expect(hydratedStates).toEqual([]);
   });
 });

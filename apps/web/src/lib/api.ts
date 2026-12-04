@@ -784,7 +784,10 @@ export function createApiClient(baseUrl = API_BASE_URL, timeoutMs = DEFAULT_TIME
         if (error instanceof HydraApiError) throw error;
         throw new HydraApiError({
           kind: "network",
-          message: error instanceof DOMException && error.name === "AbortError" ? "Stream aborted" : "HydraLab backend is unavailable",
+          message:
+            (error instanceof DOMException || error instanceof Error) && error.name === "AbortError"
+              ? "Stream aborted"
+              : "HydraLab backend is unavailable",
         });
       }
       if (!response.ok) throw new HydraApiError(await normalizeHttpError(response));
@@ -853,8 +856,10 @@ async function normalizeHttpError(response: Response): Promise<ApiError> {
       const payload = JSON.parse(raw) as Record<string, unknown> | null;
       if (payload && typeof payload === "object") {
         const detail = payload.detail ?? payload.message ?? payload.error;
-        if (typeof detail === "string" && detail.trim()) {
-          message = detail;
+        if (typeof detail === "string") {
+          if (detail.trim()) {
+            message = detail;
+          }
         } else if (detail !== undefined && detail !== null) {
           message = JSON.stringify(detail);
         }

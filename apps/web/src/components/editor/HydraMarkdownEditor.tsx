@@ -80,7 +80,7 @@ export function HydraMarkdownEditor({
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
-  const collaborationRef = useRef<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null } | null>(null);
+  const collaborationRef = useRef<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null; dispose: () => void } | null>(null);
   const collabHydratedRef = useRef(!collaboration?.enabled);
   const applyingRemoteRef = useRef(false);
   const valueRef = useRef(value);
@@ -152,21 +152,31 @@ export function HydraMarkdownEditor({
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
-    const lineSeparator = draft.includes("\r\n") ? "\r\n" : "\n";
+    let effectDisposed = false;
+    const lineSeparator = valueRef.current.includes("\r\n") ? "\r\n" : "\n";
     collabHydratedRef.current = !collaboration?.enabled;
     const collaborationExtensions = buildCollaborationExtensions({
       collaboration,
       draft: valueRef.current,
       onRemoteDocument: (next) => {
+        if (effectDisposed) return;
         valueRef.current = next;
         setDraft(next);
         onChangeRef.current(next);
       },
-      onSyncState: setRuntimeSyncState,
+      onSyncState: (state) => {
+        if (effectDisposed) return;
+        setRuntimeSyncState(state);
+      },
       onHydrated: (ready) => {
+        if (effectDisposed) return;
         collabHydratedRef.current = ready;
       },
       withRemoteSync: (fn) => {
+        if (effectDisposed) {
+          fn();
+          return;
+        }
         applyingRemoteRef.current = true;
         try {
           fn();
@@ -236,8 +246,10 @@ export function HydraMarkdownEditor({
     });
     viewRef.current = view;
     return () => {
-      view.destroy();
+      effectDisposed = true;
+      collaborationRef.current?.dispose();
       collaborationRef.current?.socket?.close();
+      view.destroy();
       collaborationRef.current?.doc.destroy();
       collaborationRef.current = null;
       viewRef.current = null;
@@ -472,7 +484,9 @@ export function canPersistCollaborationDraft(opts: {
 
 export function attachCollaborationHandlers(
   doc: Y.Doc,
-  socket: Pick<WebSocket, "readyState" | "send" | "addEventListener">,
+  socket: Pick<WebSocket, "readyState" | "send" | "addEventListener"> & {
+    removeEventListener?: WebSocket["removeEventListener"];
+  },
   options: {
     permission: CollaborationPermission;
     initialDraft: string;
@@ -481,10 +495,13 @@ export function attachCollaborationHandlers(
     onHydrated?: (hydrated: boolean) => void;
     withRemoteSync?: (fn: () => void) => void;
   },
-) {
+): () => void {
   const OPEN_STATE = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+  let disposed = false;
   let hydrated = false;
-  let pendingReplays = 0;
+  let presenceReceived = false;
+  let expectedReplays = 0;
+  let receivedReplays = 0;
 
   const applyRemote = (fn: () => void) => {
     if (options.withRemoteSync) {
@@ -495,36 +512,45 @@ export function attachCollaborationHandlers(
   };
 
   const markHydrated = () => {
-    if (hydrated) return;
+    if (disposed || hydrated) return;
     hydrated = true;
     options.onHydrated?.(true);
   };
 
   const fallbackToLocalDraft = () => {
+    if (disposed) return;
     if (!hydrated) {
-      const ytext = doc.getText("markdown");
-      if (ytext.length === 0 && options.initialDraft.length > 0) {
-        applyRemote(() => {
-          doc.transact(() => {
-            ytext.insert(0, options.initialDraft);
-          }, REMOTE_YJS_ORIGIN);
-        });
-        options.onRemoteDocument(options.initialDraft);
+      if (!presenceReceived) {
+        // Socket failed/closed before server presence (e.g., backend offline,
+        // revoked token, or 1008 excluded doc): restore local draft and allow
+        // local editing/saving.
+        const ytext = doc.getText("markdown");
+        if (ytext.length === 0 && options.initialDraft.length > 0) {
+          applyRemote(() => {
+            doc.transact(() => {
+              ytext.insert(0, options.initialDraft);
+            }, REMOTE_YJS_ORIGIN);
+          });
+          options.onRemoteDocument(options.initialDraft);
+        }
+        markHydrated();
       }
-      markHydrated();
+      // If presence arrived with expectedReplays > receivedReplays, the socket
+      // dropped mid-replay; keep hydrated=false so partial state can never
+      // overwrite the full file on disk.
     }
     options.onSyncState("offline");
   };
 
-  socket.addEventListener("close", fallbackToLocalDraft);
-  socket.addEventListener("error", fallbackToLocalDraft);
-
-  doc.on("update", (update: Uint8Array, origin: unknown) => {
+  const onDocUpdate = (update: Uint8Array, origin: unknown) => {
+    if (disposed) return;
     if (origin === REMOTE_YJS_ORIGIN || options.permission !== "edit") return;
     if (socket.readyState !== OPEN_STATE) return;
     socket.send(JSON.stringify({ type: "document-update", update: bytesToBase64(update) }));
-  });
-  socket.addEventListener("message", (event: Event) => {
+  };
+
+  const onMessage = (event: Event) => {
+    if (disposed) return;
     try {
       const data = (event as MessageEvent).data;
       const payload = JSON.parse(String(data)) as {
@@ -532,19 +558,25 @@ export function attachCollaborationHandlers(
         update?: string;
         content?: string;
         replay_count?: number;
+        replay?: boolean;
       };
       if (payload.type === "document-update" && payload.update) {
         applyRemote(() => {
           Y.applyUpdate(doc, base64ToBytes(payload.update as string), REMOTE_YJS_ORIGIN);
         });
-        if (pendingReplays > 0) {
-          pendingReplays -= 1;
-        }
-        if (pendingReplays === 0) {
-          markHydrated();
+        if (presenceReceived && !hydrated) {
+          const isReplayFrame = payload.replay === true || (payload.replay === undefined && receivedReplays < expectedReplays);
+          if (isReplayFrame) {
+            receivedReplays += 1;
+          }
+          if (receivedReplays >= expectedReplays) {
+            markHydrated();
+          }
         }
         options.onRemoteDocument(doc.getText("markdown").toString());
-        options.onSyncState("synced");
+        if (hydrated) {
+          options.onSyncState("synced");
+        }
       }
       if (payload.type === "document-snapshot" && typeof payload.content === "string") {
         const ytext = doc.getText("markdown");
@@ -554,32 +586,54 @@ export function attachCollaborationHandlers(
             ytext.insert(0, payload.content as string);
           }, REMOTE_YJS_ORIGIN);
         });
+        presenceReceived = true;
         markHydrated();
         options.onRemoteDocument(payload.content);
         options.onSyncState("synced");
       }
-      if (payload.type === "presence") {
+      if (payload.type === "presence" && typeof payload.replay_count === "number") {
+        // Only the server handshake presence carries a numeric replay_count;
+        // peer-relayed presence frames omit it and must not alter hydration.
         const ytext = doc.getText("markdown");
-        pendingReplays = typeof payload.replay_count === "number" && payload.replay_count > 0 ? payload.replay_count : 0;
-        if (pendingReplays === 0) {
-          if (payload.replay_count === 0 && ytext.length === 0 && options.initialDraft.length > 0) {
-            applyRemote(() => {
-              doc.transact(
-                () => {
-                  ytext.insert(0, options.initialDraft);
-                },
-                options.permission === "edit" ? undefined : REMOTE_YJS_ORIGIN,
-              );
-            });
+        if (!presenceReceived) {
+          presenceReceived = true;
+          expectedReplays = Math.max(0, payload.replay_count);
+          receivedReplays = 0;
+          if (expectedReplays === 0) {
+            if (ytext.length === 0 && options.initialDraft.length > 0) {
+              applyRemote(() => {
+                doc.transact(
+                  () => {
+                    ytext.insert(0, options.initialDraft);
+                  },
+                  options.permission === "edit" ? undefined : REMOTE_YJS_ORIGIN,
+                );
+              });
+            }
+            markHydrated();
           }
-          markHydrated();
         }
-        options.onSyncState("synced");
+        if (hydrated) {
+          options.onSyncState("synced");
+        }
       }
     } catch (error) {
       console.error(error);
     }
-  });
+  };
+
+  socket.addEventListener("close", fallbackToLocalDraft);
+  socket.addEventListener("error", fallbackToLocalDraft);
+  socket.addEventListener("message", onMessage);
+  doc.on("update", onDocUpdate);
+
+  return () => {
+    disposed = true;
+    doc.off("update", onDocUpdate);
+    socket.removeEventListener?.("close", fallbackToLocalDraft);
+    socket.removeEventListener?.("error", fallbackToLocalDraft);
+    socket.removeEventListener?.("message", onMessage);
+  };
 }
 
 function buildCollaborationExtensions({
@@ -597,7 +651,7 @@ function buildCollaborationExtensions({
   onSyncState: (state: SyncState) => void;
   onHydrated: (hydrated: boolean) => void;
   withRemoteSync: (fn: () => void) => void;
-  ref: React.MutableRefObject<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null } | null>;
+  ref: React.MutableRefObject<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null; dispose: () => void } | null>;
 }) {
   if (!collaboration?.enabled) return [];
   const doc = new Y.Doc();
@@ -605,8 +659,8 @@ function buildCollaborationExtensions({
   const awareness = new LocalAwareness(doc);
   const displayName = window.localStorage.getItem("hydra:collaboration:displayName") || "Local researcher";
   awareness.setLocalStateField("user", { name: displayName, color: "#2f81f7", colorLight: "rgba(47, 129, 247, 0.18)" });
-  const socket = openCollaborationSocket(collaboration, doc, draft, onRemoteDocument, onSyncState, onHydrated, withRemoteSync);
-  if (!socket) {
+  const connection = openCollaborationSocket(collaboration, doc, draft, onRemoteDocument, onSyncState, onHydrated, withRemoteSync);
+  if (!connection) {
     if (draft.length > 0) {
       doc.transact(() => {
         ytext.insert(0, draft);
@@ -621,7 +675,7 @@ function buildCollaborationExtensions({
       cursor: { anchor: cursor, head: cursor },
     });
   }
-  ref.current = { doc, awareness, socket };
+  ref.current = { doc, awareness, socket: connection?.socket ?? null, dispose: connection?.dispose ?? (() => {}) };
   return [yCollab(ytext, awareness, { undoManager: new Y.UndoManager(ytext) })];
 }
 
@@ -633,7 +687,7 @@ function openCollaborationSocket(
   onSyncState: (state: SyncState) => void,
   onHydrated: (hydrated: boolean) => void,
   withRemoteSync: (fn: () => void) => void,
-) {
+): { socket: WebSocket; dispose: () => void } | null {
   const token = window.localStorage.getItem("hydra:collaboration:sessionToken");
   if (!token) {
     onSyncState("offline");
@@ -641,9 +695,13 @@ function openCollaborationSocket(
   }
   const wsUrl = buildCollaborationWsUrl(collaboration.projectId, collaboration.documentId, token);
   const socket = new WebSocket(wsUrl);
+  let disposed = false;
   onSyncState("connecting");
-  socket.addEventListener("open", () => onSyncState("syncing"));
-  attachCollaborationHandlers(doc, socket, {
+  const onOpen = () => {
+    if (!disposed) onSyncState("syncing");
+  };
+  socket.addEventListener("open", onOpen);
+  const detachHandlers = attachCollaborationHandlers(doc, socket, {
     permission: collaboration.permission,
     initialDraft,
     onRemoteDocument,
@@ -651,7 +709,14 @@ function openCollaborationSocket(
     onHydrated,
     withRemoteSync,
   });
-  return socket;
+  return {
+    socket,
+    dispose: () => {
+      disposed = true;
+      socket.removeEventListener("open", onOpen);
+      detachHandlers();
+    },
+  };
 }
 
 class LocalAwareness {

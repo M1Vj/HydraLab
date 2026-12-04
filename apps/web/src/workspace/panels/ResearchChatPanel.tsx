@@ -132,7 +132,8 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
     };
   }, []);
 
-  async function loadChats() {
+  async function loadChats(expectedSearchSeq?: number) {
+    const seq = expectedSearchSeq ?? ++searchSeqRef.current;
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
     setLoading(true);
@@ -140,22 +141,27 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
     setStream(initialStreamState());
     try {
       const list = await fetchChats(PROJECT_ID);
+      if (seq !== searchSeqRef.current) return;
       setChats(list);
       const first = list[0]?.id ?? null;
       setChatId(first);
       activeChatRef.current = first;
       if (first) {
         const nextMessages = await fetchMessages(first);
-        if (activeChatRef.current === first) {
+        if (activeChatRef.current === first && seq === searchSeqRef.current) {
           setMessages(nextMessages);
         }
       } else {
         setMessages([]);
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
+      if (seq === searchSeqRef.current) {
+        setError(caught instanceof Error ? caught : new Error(String(caught)));
+      }
     } finally {
-      setLoading(false);
+      if (seq === searchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }
 
@@ -215,7 +221,7 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
     const seq = ++searchSeqRef.current;
     try {
       if (!term.trim()) {
-        await loadChats();
+        await loadChats(seq);
         return;
       }
       const results = await searchChats(PROJECT_ID, term);

@@ -298,11 +298,24 @@ class SelfEvolutionService:
             raise SelfEvolutionError(f"change {change_id} not found")
         return row
 
+    def _has_unsafe_path_syntax(self, target_path: str) -> bool:
+        """True if target_path is absolute or contains parent-traversal (`..`) segments."""
+        normalized = str(target_path or "").replace("\\", "/").strip()
+        if not normalized or normalized.startswith("/"):
+            return True
+        parsed = Path(normalized)
+        if parsed.is_absolute() or parsed.drive:
+            return True
+        return ".." in parsed.parts
+
     def _contains_symlink(self, root: Path, target_path: str) -> bool:
-        """True if the target or any intermediate component under root is a symlink."""
-        raw = root / target_path
+        """True if target_path has unsafe traversal syntax or traverses/points to a symlink."""
+        if self._has_unsafe_path_syntax(target_path):
+            return True
+        normalized = str(target_path).replace("\\", "/")
+        raw = root / normalized
         current = root
-        for part in Path(target_path).parts:
+        for part in Path(normalized).parts:
             current = current / part
             if current.is_symlink():
                 return True

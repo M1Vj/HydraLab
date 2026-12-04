@@ -33,9 +33,10 @@ function collectPageCapture(): Omit<PageCapture, "project_id" | "source_policy" 
   };
 }
 
-const contentScriptGlobal = globalThis as typeof globalThis & { __hydralabContentListenerRegistered?: boolean };
-if (!contentScriptGlobal.__hydralabContentListenerRegistered) {
-  contentScriptGlobal.__hydralabContentListenerRegistered = true;
+(() => {
+  const scope = globalThis as typeof globalThis & { __hydralabContentListenerRegistered?: boolean };
+  if (scope.__hydralabContentListenerRegistered) return;
+  scope.__hydralabContentListenerRegistered = true;
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
     if (!message || typeof message !== "object" || (message as { type?: string }).type !== "hydralab.contentCapture") {
       return false;
@@ -43,5 +44,5 @@ if (!contentScriptGlobal.__hydralabContentListenerRegistered) {
     respond(collectPageCapture());
     return false;
   });
-}
+})();
 

@@ -8,6 +8,7 @@ disabled ``setup required`` option until ``feature/01-12`` registers an exporter
 from __future__ import annotations
 
 import io
+import posixpath
 import re
 import zipfile
 from dataclasses import dataclass, field
@@ -101,7 +102,10 @@ def _is_secret_file(name: str) -> bool:
 
 def should_exclude(relative_path: str, options: Optional[ExportOptions] = None) -> bool:
     options = options or ExportOptions()
-    parts = Path(relative_path).parts
+    normalized = posixpath.normpath(str(relative_path or "").replace("\\", "/")).lstrip("/")
+    if not normalized or normalized == "." or normalized.startswith(".."):
+        return True
+    parts = Path(normalized).parts
     if not parts:
         return True
     lower_parts = tuple(part.lower() for part in parts)
