@@ -27,39 +27,38 @@ DESTRUCTIVE_SUBCOMMANDS: frozenset[str] = frozenset(
     {"reset", "checkout", "clean", "rebase", "merge", "push"}
 )
 
-# Command-executing / config-injecting Git options forbidden on destructive ops (DEC-6).
-_FORBIDDEN_GIT_FLAG_PREFIXES: tuple[str, ...] = (
-    "-x",
-    "--exec",
-    "--exec-path",
-    "--receive-pack",
-    "--upload-pack",
-    "-c",
-    "--config",
-    "--config-env",
-    "--ext-diff",
-    "--textconv",
-    "--git-dir",
-    "--work-tree",
-    "--template",
-    "--hooks",
-)
+# Strict per-subcommand allowlist of safe Git options for destructive ops (DEC-6).
+# Using an exact allowlist (never a denylist) prevents Git's parse-options
+# unambiguous long-option prefix matching (e.g. ``--exe=``, ``--ex=``,
+# ``--rece=``) and arbitrary config/exec flag injection.
+_ALLOWED_DESTRUCTIVE_FLAGS: dict[str, frozenset[str]] = {
+    "reset": frozenset({"--soft", "--mixed", "--hard", "--merge", "--keep", "--quiet", "-q"}),
+    "checkout": frozenset({"-b", "-B", "--force", "-f", "--detach", "--track", "--no-track", "--quiet", "-q", "--ours", "--theirs"}),
+    "clean": frozenset({"-f", "--force", "-d", "-n", "--dry-run", "-q", "--quiet"}),
+    "rebase": frozenset({"--abort", "--continue", "--skip", "--onto", "--autostash", "--no-autostash", "--quiet", "-q"}),
+    "merge": frozenset({"--abort", "--continue", "--no-ff", "--ff-only", "--ff", "--squash", "--no-commit", "--no-edit", "--quiet", "-q"}),
+    "push": frozenset({"--force", "-f", "--force-with-lease", "--set-upstream", "-u", "--tags", "--delete", "-d", "--dry-run", "-n", "--quiet", "-q"}),
+}
 
 
 def _validate_destructive_args(subcommand: str, args: list[str]) -> None:
+    allowed = _ALLOWED_DESTRUCTIVE_FLAGS.get(subcommand, frozenset())
     for arg in args:
         text = str(arg or "")
         if not text:
             continue
-        if any(text == flag or text.startswith(f"{flag}=") for flag in _FORBIDDEN_GIT_FLAG_PREFIXES):
+        if text == "--":
+            break
+        if text.startswith("-") and text != "-":
+            if text in allowed:
+                continue
+            if subcommand == "push" and text.startswith("--force-with-lease="):
+                continue
+            # Allow compact short-flag clusters (e.g. ``-fd`` for clean) ONLY
+            # when every single flag letter is individually allowlisted.
+            if not text.startswith("--") and len(text) > 2 and all(f"-{ch}" in allowed for ch in text[1:]):
+                continue
             raise GitError(f"disallowed git option for {subcommand}: {text}")
-        # Catch short-flag clusters such as `-ix` (rebase --interactive --exec) or `-c...`
-        if text.startswith("-") and not text.startswith("--") and len(text) > 1:
-            short_chars = text[1:]
-            if subcommand == "rebase" and "x" in short_chars:
-                raise GitError(f"disallowed git option for {subcommand}: {text}")
-            if short_chars.startswith("c"):
-                raise GitError(f"disallowed git option for {subcommand}: {text}")
 
 
 class GitError(RuntimeError):

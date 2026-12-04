@@ -298,6 +298,16 @@ class SelfEvolutionService:
             raise SelfEvolutionError(f"change {change_id} not found")
         return row
 
+    def _contains_symlink(self, root: Path, target_path: str) -> bool:
+        """True if the target or any intermediate component under root is a symlink."""
+        raw = root / target_path
+        current = root
+        for part in Path(target_path).parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+        return raw.is_symlink()
+
     def _classify_proposal(
         self, category: str, target_path: str, unified_diff: str, new_content: str
     ) -> tuple[str, str]:
@@ -305,30 +315,47 @@ class SelfEvolutionService:
         risk_class, risk_reason = classify_diff(category, target_path, unified_diff)
         if risk_class == REVIEW_REQUIRED:
             return risk_class, risk_reason
+        root = self.project_root.resolve()
+        if self._contains_symlink(root, target_path):
+            return REVIEW_REQUIRED, "target path traverses or points to a symlink"
         existing = ""
+        resolved_target_path = target_path
         try:
-            root = self.project_root.resolve()
             candidate = (root / target_path).resolve()
-            if (candidate == root or candidate.is_relative_to(root)) and candidate.is_file():
+            if candidate != root and not candidate.is_relative_to(root):
+                return REVIEW_REQUIRED, "target path escapes project root"
+            resolved_target_path = candidate.relative_to(root).as_posix() if candidate != root else candidate.name
+            resolved_risk, resolved_reason = classify_diff(category, resolved_target_path, unified_diff)
+            if resolved_risk == REVIEW_REQUIRED:
+                return resolved_risk, resolved_reason
+            if candidate.is_file():
                 existing = candidate.read_text(encoding="utf-8", errors="replace")
         except OSError:
             existing = ""
+        existing_lines = existing.splitlines(keepends=True)
+        new_lines = (new_content or "").splitlines(keepends=True)
+        # Full-file context prevents YAML block headers (e.g. allowed_capabilities:)
+        # from falling outside a 3-line diff hunk on longer lists.
+        full_context = max(len(existing_lines), len(new_lines), 3)
         computed_diff = "".join(
             difflib.unified_diff(
-                existing.splitlines(keepends=True),
-                (new_content or "").splitlines(keepends=True),
-                fromfile=f"a/{target_path}",
-                tofile=f"b/{target_path}",
+                existing_lines,
+                new_lines,
+                fromfile=f"a/{resolved_target_path}",
+                tofile=f"b/{resolved_target_path}",
+                n=full_context,
             )
         )
         if computed_diff:
-            computed_risk, computed_reason = classify_diff(category, target_path, computed_diff)
+            computed_risk, computed_reason = classify_diff(category, resolved_target_path, computed_diff)
             if computed_risk == REVIEW_REQUIRED:
                 return computed_risk, computed_reason
         return risk_class, risk_reason
 
     def _write_target(self, row: SelfEvolutionChange) -> None:
         root = self.project_root.resolve()
+        if self._contains_symlink(root, row.target_path):
+            raise SelfEvolutionError("target path traverses or points to a symlink; refusing to write")
         target = (root / row.target_path).resolve()
         # is_relative_to (not str.startswith) so a sibling dir sharing the root's
         # name prefix (e.g. ``../Hydra-evil/payload.py``) cannot escape — this is

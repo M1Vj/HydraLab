@@ -1002,9 +1002,10 @@ def create_app() -> FastAPI:
     @app.put("/api/skills/{skill_id}")
     async def edit_skill(skill_id: str, request: SkillEditRequest) -> dict[str, object]:
         registry = _load_skills()
-        if registry.get(skill_id) is None:
+        skill = registry.get(skill_id)
+        if skill is None:
             raise HTTPException(status_code=404, detail="skill not found")
-        reason = edit_skill_text(_skill_state_dir(), skill_id, request.text)
+        reason = edit_skill_text(_skill_state_dir(), skill_id, request.text, expected_scope=skill.scope)
         updated = _load_skills().get(skill_id)
         if updated is None:
             raise HTTPException(status_code=404, detail="skill not found")
@@ -1075,11 +1076,6 @@ def create_app() -> FastAPI:
     ) -> dict[str, object]:
         policy = await _mode_policy(session, request.project_id)
         privacy = _assistant_privacy()
-        if privacy.get("offline_only"):
-            raise HTTPException(
-                status_code=403,
-                detail={"reason": "offline-only mode blocks autonomous browser runs"},
-            )
         mode = policy.default_mode or privacy["default_mode"]
         recipe_privacy = {
             "g3_enabled": privacy["g3_enabled"],
@@ -1521,30 +1517,36 @@ def create_app() -> FastAPI:
                 connection.disconnect()
                 await websocket.close(code=1008)
                 return
-            replay_log = await CollaborationDocumentStore(auth_session).load_updates(
-                project_id=project_id, document_id=document_id
-            )
-        await websocket.accept()
-        await websocket.send_json(
-            {
-                "type": "presence",
-                "sync_state": "synced",
-                "document_id": document_id,
-                "replay_count": len(replay_log),
-                "collaborator": {
-                    "id": connection.collaborator_id,
-                    "display_name": connection.display_name,
-                    "permission": connection.permission,
-                },
-            }
-        )
-        # Replay the persisted Yjs update log so a joining (or reconnecting,
-        # or post-restart) client rebuilds the document's collaborative state
-        # before it starts editing.
-        for update_b64 in replay_log:
-            await websocket.send_json({"type": "document-update", "update": update_b64})
-        _COLLAB_ROOMS.join(project_id, document_id, websocket)
+        # Wrap accept, room registration, replay, and receive loop in a single
+        # try/finally so SyncConnection and room membership can never leak on
+        # early disconnects. Join the room BEFORE loading the replay log so
+        # concurrent peer broadcasts are never missed (Yjs merges overlaps
+        # idempotently).
         try:
+            await websocket.accept()
+            _COLLAB_ROOMS.join(project_id, document_id, websocket)
+            async with async_session_maker() as replay_session:
+                replay_log = await CollaborationDocumentStore(replay_session).load_updates(
+                    project_id=project_id, document_id=document_id
+                )
+            await websocket.send_json(
+                {
+                    "type": "presence",
+                    "sync_state": "synced",
+                    "document_id": document_id,
+                    "replay_count": len(replay_log),
+                    "collaborator": {
+                        "id": connection.collaborator_id,
+                        "display_name": connection.display_name,
+                        "permission": connection.permission,
+                    },
+                }
+            )
+            # Replay the persisted Yjs update log so a joining (or reconnecting,
+            # or post-restart) client rebuilds the document's collaborative state
+            # before it starts editing.
+            for update_b64 in replay_log:
+                await websocket.send_json({"type": "document-update", "update": update_b64})
             while connection.connected:
                 try:
                     message = await asyncio.wait_for(
@@ -4173,7 +4175,8 @@ def write_chat_artifact(project_root: Path, chat: dict[str, Any], messages: list
     """
     chats_dir = project_root / "work" / "chats"
     chats_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = "".join(c for c in str(chat.get("name") or "chat") if c.isalnum() or c in (" ", "_", "-")).strip() or "chat"
+    raw_name = scrub_secret_text(str(chat.get("name") or "chat"))
+    safe_name = "".join(c for c in raw_name if c.isalnum() or c in (" ", "_", "-")).strip() or "chat"
     stamp = int(time.time())
     path = chats_dir / f"{safe_name}-{stamp}.md"
     ids = [m["id"] for m in messages]

@@ -14,13 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
-# Directories that are always excluded from any export.
+# Directories that are always excluded from any export (compared case-insensitively).
 _ALWAYS_EXCLUDED_DIRS: frozenset[str] = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules", ".venv"}
 )
-
-# ``.hydralab`` subfolders that are always excluded (caches/temp/raw logs/runtime).
-_HYDRALAB_EXCLUDED = frozenset({"cache", "temp", "logs", "runtime", "indexes"})
 
 # Secret-bearing files excluded by name/suffix.
 _SECRET_FILENAMES = frozenset({".env", ".netrc", "credentials", "secrets"})
@@ -107,27 +104,33 @@ def should_exclude(relative_path: str, options: Optional[ExportOptions] = None) 
     parts = Path(relative_path).parts
     if not parts:
         return True
-    # Match an always-excluded dir at ANY depth, not just the first segment, so a
+    lower_parts = tuple(part.lower() for part in parts)
+    # Match an always-excluded dir at ANY depth (case-insensitively), so a
     # nested/submodule ``.git`` or vendored ``node_modules`` (e.g.
     # ``apps/web/.git/config`` carrying a credential remote URL) is excluded too
     # (HL privacy audit H2).
-    if any(part in _ALWAYS_EXCLUDED_DIRS for part in parts):
+    if any(part in _ALWAYS_EXCLUDED_DIRS for part in lower_parts):
         return True
     if _is_secret_file(parts[-1]):
         return True
-    posix = "/".join(parts)
+    lower_posix = "/".join(lower_parts)
     enabled = options.enabled_categories()
     opted_in_hydralab = False
     for category, prefixes in _OPT_IN_PREFIXES.items():
         for prefix in prefixes:
-            if posix == prefix or posix.startswith(prefix + "/") or f"/{prefix}/" in f"/{posix}":
+            if prefix.startswith(".hydralab/"):
+                # Only match the root .hydralab/<opt-in> prefix (never nested
+                # paths like .hydralab/backups/.hydralab/browser/...).
+                if (lower_posix == prefix or lower_posix.startswith(prefix + "/")) and ".hydralab" not in lower_parts[1:]:
+                    if category not in enabled:
+                        return True
+                    opted_in_hydralab = True
+            elif lower_posix == prefix or lower_posix.startswith(prefix + "/") or f"/{prefix}/" in f"/{lower_posix}":
                 if category not in enabled:
                     return True
-                if prefix.startswith(".hydralab/"):
-                    opted_in_hydralab = True
     # Exclude all internal .hydralab/ state by default (DBs, backups, credentials,
     # checkpoints, caches, skill-state, browser snapshots unless explicitly opted in).
-    if ".hydralab" in parts and not opted_in_hydralab:
+    if ".hydralab" in lower_parts and not opted_in_hydralab:
         return True
     return False
 

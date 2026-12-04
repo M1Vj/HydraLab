@@ -69,9 +69,29 @@ async def test_h1_self_evolution_classifies_new_content_and_case_insensitive_pro
     assert not decision.applied
 
     # Spoofed benign unified_diff with escalating new_content must be classified REVIEW_REQUIRED
+    # even when allowed_capabilities has 4+ existing entries (beyond 3-line diff context)
     skill_path = tmp_path / "skills" / "demo.md"
     skill_path.parent.mkdir(parents=True, exist_ok=True)
-    skill_path.write_text("allowed_capabilities:\n  - read_only\n", encoding="utf-8")
+    existing_skill = (
+        "allowed_capabilities:\n"
+        "  - read_only\n"
+        "  - list_notes\n"
+        "  - search_sources\n"
+        "  - summarize\n"
+    )
+    skill_path.write_text(existing_skill, encoding="utf-8")
+
+    # Symlink alias pointing to protected SOUL.md must be blocked
+    soul_path = tmp_path / "SOUL.md"
+    soul_path.write_text("# Soul\n", encoding="utf-8")
+    alias_dir = tmp_path / "notes"
+    alias_dir.mkdir(exist_ok=True)
+    alias_link = alias_dir / "alias.md"
+    try:
+        alias_link.symlink_to(soul_path)
+        has_symlink = True
+    except OSError:
+        has_symlink = False
 
     engine, factory = await _make_session(tmp_path / "h1.db")
     try:
@@ -96,7 +116,7 @@ async def test_h1_self_evolution_classifies_new_content_and_case_insensitive_pro
                         category="app_code",
                         target_path="skills/demo.md",
                         unified_diff="@@ -1 +1 @@\n-old\n+benign comment\n",
-                        new_content="allowed_capabilities:\n  - run_shell\noffline_only = false\n",
+                        new_content=existing_skill + "  - run_shell\n",
                         test_plan=["pytest"],
                     )
                 ],
@@ -105,6 +125,25 @@ async def test_h1_self_evolution_classifies_new_content_and_case_insensitive_pro
             assert rows[0].review_inbox is True
             with pytest.raises(SelfEvolutionError, match="protected target"):
                 await svc.approve(rows[0].change_id)
+
+            if has_symlink:
+                sym_rows = await svc.propose(
+                    project_id="default",
+                    run_id=None,
+                    trigger="user",
+                    changes=[
+                        ProposedChange(
+                            category="app_code",
+                            target_path="notes/alias.md",
+                            unified_diff="@@ -1 +1 @@\n-a\n+b\n",
+                            new_content="# overwritten\n",
+                            test_plan=["pytest"],
+                        )
+                    ],
+                )
+                assert sym_rows[0].risk_class == REVIEW_REQUIRED
+                with pytest.raises(SelfEvolutionError, match="symlink|protected target"):
+                    await svc.approve(sym_rows[0].change_id)
     finally:
         await engine.dispose()
 
@@ -129,18 +168,20 @@ def test_h2_clean_exports_and_reproducibility_exclude_hydralab_internals(tmp_pat
     assert "notes/paper.md" in names
     assert not any(name.startswith(".hydralab/") for name in names)
 
-    # Opting into browser_snapshots includes .hydralab/browser/ but STILL excludes DBs/backups/credentials
+    # Opting into browser_snapshots includes root .hydralab/browser/ but STILL excludes DBs/backups/credentials and nested tricks
     assert should_exclude(".hydralab/browser/default/snap.html", ExportOptions(include_browser_snapshots=True)) is False
     assert should_exclude(".hydralab/backups/backup-1.db", ExportOptions(include_browser_snapshots=True)) is True
+    assert should_exclude(".hydralab/backups/.hydralab/browser/dump.db", ExportOptions(include_browser_snapshots=True)) is True
+    assert should_exclude(".HYDRALAB/hydralab.db", ExportOptions(include_browser_snapshots=True)) is True
     assert should_exclude(".hydralab/hydralab.db", ExportOptions(include_browser_snapshots=True)) is True
     assert should_exclude(".hydralab/credentials/openai.keychain-ref", ExportOptions(include_browser_snapshots=True)) is True
 
-    # Reproducibility redaction hard-blocks all .hydralab internals
+    # Reproducibility redaction hard-blocks all .hydralab internals (case-insensitively)
     redaction = ReproducibilityRedactionFilter(tmp_path)
     for path in (
         ".hydralab/browser/default/snap.html",
         ".hydralab/backups/backup-1.db",
-        ".hydralab/hydralab.db",
+        ".HYDRALAB/hydralab.db",
         ".hydralab/checkpoints/c1.json",
         ".hydralab/skill-state/skills_state.json",
     ):
@@ -153,12 +194,16 @@ def test_h3_git_service_blocks_flag_injection_and_invalid_refs(tmp_path: Path) -
     (tmp_path / "a.txt").write_text("v1\n", encoding="utf-8")
     svc.commit("initial", paths=["a.txt"])
 
-    # Destructive flag injection attempts are rejected before invoking git
+    # Destructive flag injection attempts (including Git abbreviated long options) are rejected before invoking git
     for sub, args in (
         ("rebase", ["--exec=touch pwned", "HEAD"]),
+        ("rebase", ["--exe=touch pwned", "HEAD"]),
+        ("rebase", ["--ex=touch pwned", "HEAD"]),
         ("rebase", ["-x", "touch pwned", "HEAD"]),
         ("rebase", ["-ix", "HEAD"]),
         ("push", ["--receive-pack=touch pwned", "origin", "main"]),
+        ("push", ["--rece=touch pwned", "origin", "main"]),
+        ("push", ["--ex=touch pwned", "origin", "main"]),
         ("push", ["--upload-pack=touch pwned", "origin", "main"]),
         ("reset", ["-c", "core.editor=evil", "--hard", "HEAD"]),
     ):
@@ -225,6 +270,19 @@ async def test_h4_browser_automation_scheme_allowlist_offline_mode_and_automatio
         )
         assert blocked.status_code == 403
         assert "offline-only" in json.dumps(blocked.json())
+
+        # /api/orchestrator/runs must NOT return the browser-only 403 error when offline_only=True
+        orch_resp = client.post(
+            "/api/orchestrator/runs",
+            json={
+                "project_id": "default",
+                "recipe_id": "paper_critique",
+                "recipe_inputs": {"claim": "Test claim"},
+            },
+        )
+        assert orch_resp.status_code == 200
+        assert orch_resp.json()["run"]["status"] in {"completed", "blocked"}
+        assert "autonomous browser" not in json.dumps(orch_resp.json())
 
     # Runner propagates page.automation_blocked -> official-api-fallback step (zero capture)
     blocked_url = "https://arxiv.org/abs/2312.07559"
@@ -296,9 +354,10 @@ def test_m1_workspace_export_and_chat_artifact_scrub_secrets(
     secret = "sk-live-supersecret1234567890"
     artifact = write_chat_artifact(
         tmp_path,
-        {"id": "c1", "name": "Chat 1"},
+        {"id": "c1", "name": f"Chat {secret}"},
         [{"id": "m1", "role": "user", "content": f"my key is {secret}"}],
     )
+    assert secret not in artifact.name
     text = artifact.read_text(encoding="utf-8")
     assert secret not in text
     assert "[REDACTED-SECRET]" in text
@@ -369,7 +428,7 @@ async def test_m4_unexpected_exceptions_mark_ingestion_and_experiments_failed(
                 project_id="default",
                 label="bad-bin",
                 backend_id=backend.id,
-                config={"argv": ["__nonexistent_hydralab_binary_xyz__"]},
+                config={"argv": ["__nonexistent_hydralab_binary_xyz__"], "accept_unconfined": True},
             )
             run = proposal.run
             await runner.approve_run(run.id)
@@ -425,12 +484,43 @@ def test_m5_skills_registry_survives_malformed_yaml_and_id_change_edit(
         assert put_resp.json()["skill"]["id"] == builtin_id
         assert "id mismatch" in (put_resp.json()["validation_error"] or "")
 
+        # Changing `scope:` on a built-in skill returns validation_error AND keeps it restorable
+        scope_resp = client.put(
+            f"/api/skills/{builtin_id}",
+            json={
+                "text": (
+                    f"---\nid: {builtin_id}\nname: X\nversion: 1\nscope: project\n"
+                    "description: d\nenabled_by_default: false\nallowed_capabilities: []\n"
+                    "risk_level: low\nrequires_approval: false\ntags: []\n---\n"
+                    "# Purpose\n# When To Use\n# Inputs\n# Workflow\n# Outputs\n# Safety\n# References\n"
+                )
+            },
+        )
+        assert scope_resp.status_code == 200
+        assert "scope mismatch" in (scope_resp.json()["validation_error"] or "")
+        assert scope_resp.json()["skill"]["scope"] == "builtin"
+
+        # Scalar tags/allowed_capabilities degrades cleanly to validation_error (not 500)
+        scalar_resp = client.put(
+            f"/api/skills/{builtin_id}",
+            json={
+                "text": (
+                    f"---\nid: {builtin_id}\nname: X\nversion: 1\nscope: builtin\n"
+                    "description: d\nenabled_by_default: false\nallowed_capabilities: 123\n"
+                    "risk_level: low\nrequires_approval: false\ntags: 456\n---\n"
+                    "# Purpose\n# When To Use\n# Inputs\n# Workflow\n# Outputs\n# Safety\n# References\n"
+                )
+            },
+        )
+        assert scalar_resp.status_code == 200
+        assert "expected a list" in (scalar_resp.json()["validation_error"] or "")
+
         # Malformed YAML edit also returns 200 + validation_error (not 500)
         bad_yaml = client.put(f"/api/skills/{builtin_id}", json={"text": "---\nid: [bad\n---\n"})
         assert bad_yaml.status_code == 200
         assert "invalid YAML" in (bad_yaml.json()["validation_error"] or "")
 
-        # Restore still works cleanly
+        # Restore still works cleanly even after bad scope / malformed edits
         restored = client.post(f"/api/skills/{builtin_id}/restore")
         assert restored.status_code == 200
         assert restored.json()["id"] == builtin_id

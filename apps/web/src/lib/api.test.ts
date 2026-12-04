@@ -76,5 +76,40 @@ describe("api client error normalization", () => {
       throw new Error("connection reset");
     };
     await expect(client.stream("/api/chat/completions", {}, () => {})).rejects.toBeInstanceOf(HydraApiError);
+
+    // Mid-stream reader errors and malformed SSE JSON payloads also normalize to HydraApiError
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          pull() {
+            throw new TypeError("socket dropped mid-stream");
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    await expect(client.stream("/api/chat/completions", {}, () => {})).rejects.toBeInstanceOf(HydraApiError);
+
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode("data: {not-valid-json\n\n"));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    await expect(client.stream("/api/chat/completions", {}, () => {})).rejects.toBeInstanceOf(HydraApiError);
+
+    // HTTP error with { detail: null } does not stringify as "null"
+    globalThis.fetch = async () =>
+      new Response('{"detail":null}', { status: 500, statusText: "Internal Server Error" });
+    try {
+      await client.get("/api/null-detail");
+      expect.unreachable("expected HydraApiError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(HydraApiError);
+      expect((error as HydraApiError).message).not.toBe("null");
+    }
   });
 });

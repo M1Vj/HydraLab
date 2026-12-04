@@ -798,7 +798,13 @@ export function createApiClient(baseUrl = API_BASE_URL, timeoutMs = DEFAULT_TIME
           .filter((line) => line.startsWith("data:"))
           .map((line) => line.slice(5).trim());
         if (dataLines.length === 0) return;
-        onEvent(JSON.parse(dataLines.join("\n")));
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(dataLines.join("\n"));
+        } catch {
+          throw new HydraApiError({ kind: "http", status: response.status, message: "Malformed SSE event payload" });
+        }
+        onEvent(parsed);
       };
       try {
         while (true) {
@@ -817,6 +823,15 @@ export function createApiClient(baseUrl = API_BASE_URL, timeoutMs = DEFAULT_TIME
         if (buffer.trim()) {
           emitChunk(buffer);
         }
+      } catch (error) {
+        if (error instanceof HydraApiError) throw error;
+        throw new HydraApiError({
+          kind: "network",
+          message:
+            (error instanceof DOMException || error instanceof Error) && error.name === "AbortError"
+              ? "Stream aborted"
+              : "HydraLab stream interrupted",
+        });
       } finally {
         try {
           await reader.cancel();
@@ -840,7 +855,7 @@ async function normalizeHttpError(response: Response): Promise<ApiError> {
         const detail = payload.detail ?? payload.message ?? payload.error;
         if (typeof detail === "string" && detail.trim()) {
           message = detail;
-        } else if (detail !== undefined) {
+        } else if (detail !== undefined && detail !== null) {
           message = JSON.stringify(detail);
         }
       }

@@ -107,10 +107,20 @@ def validate_skill(front_matter: dict[str, Any], body: str, *, expected_scope: s
         return f"invalid scope: {scope}"
     if expected_scope and scope != expected_scope:
         return f"scope mismatch: declared {scope} in {expected_scope} folder"
+    for list_field in ("tags", "allowed_capabilities"):
+        val = front_matter.get(list_field)
+        if val is not None and not isinstance(val, list):
+            return f"invalid {list_field}: expected a list"
     missing_sections = [section for section in REQUIRED_BODY_SECTIONS if section not in body]
     if missing_sections:
         return f"missing required section: {missing_sections[0]}"
     return None
+
+
+def _safe_str_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return []
 
 
 def _skill_from_text(
@@ -132,15 +142,15 @@ def _skill_from_text(
     return LoadedSkill(
         id=skill_id,
         name=str(front_matter.get("name") or skill_id),
-        scope=str(front_matter.get("scope") or expected_scope),
+        scope=expected_scope,
         path=str(path),
         enabled=reason is None and enabled_default,
         risk_level=str(front_matter.get("risk_level") or "unknown"),
         requires_approval=bool(front_matter.get("requires_approval", True)),
         description=str(front_matter.get("description") or ""),
         version=str(front_matter.get("version") or ""),
-        tags=list(front_matter.get("tags") or []),
-        allowed_capabilities=list(front_matter.get("allowed_capabilities") or []),
+        tags=_safe_str_list(front_matter.get("tags")),
+        allowed_capabilities=_safe_str_list(front_matter.get("allowed_capabilities")),
         enabled_by_default=enabled_default,
         disabled_reason=reason,
         front_matter=front_matter,
@@ -269,10 +279,16 @@ def set_skill_enabled(state_dir: Path, skill: LoadedSkill, enabled: bool) -> Non
     save_skill_state(state_dir, state)
 
 
-def edit_skill_text(state_dir: Path, skill_id: str, text: str) -> str | None:
+def edit_skill_text(
+    state_dir: Path,
+    skill_id: str,
+    text: str,
+    *,
+    expected_scope: str | None = None,
+) -> str | None:
     """Persist an edited skill body/front matter. Returns a validation error or None."""
     front_matter, body = parse_skill_file(text)
-    reason = validate_skill(front_matter, body)
+    reason = validate_skill(front_matter, body, expected_scope=expected_scope)
     declared_id = str(front_matter.get("id") or "")
     if reason is None and declared_id and declared_id != skill_id:
         reason = f"skill id mismatch: expected {skill_id}, got {declared_id}"

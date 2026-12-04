@@ -123,6 +123,7 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
 
   const streaming = stream.status === "streaming";
   const consentBlocked = isConsentBlocked(stream);
+  const searchSeqRef = useRef(0);
 
   useEffect(() => {
     void loadChats();
@@ -143,7 +144,14 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
       const first = list[0]?.id ?? null;
       setChatId(first);
       activeChatRef.current = first;
-      if (first) setMessages(await fetchMessages(first));
+      if (first) {
+        const nextMessages = await fetchMessages(first);
+        if (activeChatRef.current === first) {
+          setMessages(nextMessages);
+        }
+      } else {
+        setMessages([]);
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error(String(caught)));
     } finally {
@@ -164,7 +172,9 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
         setMessages(nextMessages);
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
+      if (activeChatRef.current === id) {
+        setError(caught instanceof Error ? caught : new Error(String(caught)));
+      }
     }
   }
 
@@ -202,14 +212,20 @@ export function ResearchChatPanel({ announce }: PanelComponentProps) {
 
   async function onSearch(term: string) {
     setSearchTerm(term);
+    const seq = ++searchSeqRef.current;
     try {
       if (!term.trim()) {
         await loadChats();
         return;
       }
-      setChats(await searchChats(PROJECT_ID, term));
+      const results = await searchChats(PROJECT_ID, term);
+      if (seq === searchSeqRef.current) {
+        setChats(results);
+      }
     } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
+      if (seq === searchSeqRef.current) {
+        setError(caught instanceof Error ? caught : new Error(String(caught)));
+      }
     }
   }
 

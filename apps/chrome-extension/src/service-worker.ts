@@ -69,7 +69,11 @@ async function setStatus(next: BridgeStatus) {
 
 async function runtimeDescriptor(): Promise<RuntimeDescriptor> {
   const stored = await chrome.storage.local.get({ runtimeDescriptor: DEFAULT_DESCRIPTOR });
-  return validateRuntimeDescriptor(stored.runtimeDescriptor ?? DEFAULT_DESCRIPTOR);
+  try {
+    return validateRuntimeDescriptor(stored.runtimeDescriptor ?? DEFAULT_DESCRIPTOR);
+  } catch {
+    return DEFAULT_DESCRIPTOR;
+  }
 }
 
 async function handshake(): Promise<string> {
@@ -104,14 +108,21 @@ async function handshake(): Promise<string> {
 async function bridgeFetch(path: string, payload: unknown, retryOnAuthError = true): Promise<unknown> {
   const descriptor = await runtimeDescriptor();
   const bearer = token ?? (await handshake());
-  const response = await fetch(`${descriptor.base_url}${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${bearer}`,
-    },
-    body: JSON.stringify(payload),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${descriptor.base_url}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bearer}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    token = null;
+    await setStatus("not-running");
+    throw error;
+  }
   if (response.status === 401 && retryOnAuthError) {
     token = null;
     await reconnect();
@@ -186,6 +197,7 @@ function isExtensionPopupSender(sender: unknown): boolean {
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (!message || typeof message !== "object") return false;
     const msg = message as BridgeMessage;
     if (msg.type === "hydralab.status") {
       respond({ status });

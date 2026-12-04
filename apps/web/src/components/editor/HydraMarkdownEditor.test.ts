@@ -1,11 +1,34 @@
 import { describe, expect, test } from "bun:test";
 import * as Y from "yjs";
-import { attachCollaborationHandlers, buildCollaborationWsUrl } from "./HydraMarkdownEditor";
+import { attachCollaborationHandlers, buildCollaborationWsUrl, canPersistCollaborationDraft } from "./HydraMarkdownEditor";
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
+}
+
+function createFakeSocket() {
+  const sent: string[] = [];
+  const listeners = new Map<string, Array<(event: Event) => void>>();
+  const socket = {
+    readyState: 1,
+    send: (payload: string) => {
+      sent.push(payload);
+    },
+    addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+      if (typeof fn !== "function") return;
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    emit: (type: string, event: Partial<MessageEvent> = {}) => {
+      for (const fn of listeners.get(type) ?? []) {
+        fn(event as Event);
+      }
+    },
+  };
+  return { socket, sent };
 }
 
 describe("HydraMarkdownEditor collaboration helpers", () => {
@@ -35,32 +58,31 @@ describe("HydraMarkdownEditor collaboration helpers", () => {
     const serverUpdate = Y.encodeStateAsUpdate(originDoc);
 
     const clientDoc = new Y.Doc();
-    const sent: string[] = [];
-    const listeners: Array<(event: Event) => void> = [];
-    const fakeSocket = {
-      readyState: 1,
-      send: (payload: string) => {
-        sent.push(payload);
-      },
-      addEventListener: (_type: string, fn: EventListenerOrEventListenerObject) => {
-        if (typeof fn === "function") listeners.push(fn);
-      },
-    };
+    const { socket, sent } = createFakeSocket();
 
     const remoteDocs: string[] = [];
-    attachCollaborationHandlers(clientDoc, fakeSocket, {
+    const hydratedStates: boolean[] = [];
+    let remoteSyncCalls = 0;
+    attachCollaborationHandlers(clientDoc, socket, {
       permission: "edit",
       initialDraft: "Hello",
       onRemoteDocument: (val) => remoteDocs.push(val),
       onSyncState: () => {},
+      onHydrated: (ready) => hydratedStates.push(ready),
+      withRemoteSync: (fn) => {
+        remoteSyncCalls += 1;
+        fn();
+      },
     });
 
     // Server sends presence (replay_count: 1) followed by replayed update
-    for (const listener of listeners) {
-      listener({ data: JSON.stringify({ type: "presence", replay_count: 1 }) } as MessageEvent);
-      listener({ data: JSON.stringify({ type: "document-update", update: toBase64(serverUpdate) }) } as MessageEvent);
-    }
+    socket.emit("message", { data: JSON.stringify({ type: "presence", replay_count: 1 }) });
+    // Still waiting on the 1 replayed update before hydration completes
+    expect(hydratedStates).toEqual([]);
+    socket.emit("message", { data: JSON.stringify({ type: "document-update", update: toBase64(serverUpdate) }) });
 
+    expect(hydratedStates).toEqual([true]);
+    expect(remoteSyncCalls).toBe(1);
     expect(clientDoc.getText("markdown").toString()).toBe("Hello");
     expect(remoteDocs).toEqual(["Hello"]);
     expect(sent).toEqual([]);
@@ -73,28 +95,54 @@ describe("HydraMarkdownEditor collaboration helpers", () => {
 
   test("read-only collaborator never sends document-update frames on empty-room seed", () => {
     const clientDoc = new Y.Doc();
-    const sent: string[] = [];
-    const listeners: Array<(event: Event) => void> = [];
-    const fakeSocket = {
-      readyState: 1,
-      send: (payload: string) => sent.push(payload),
-      addEventListener: (_type: string, fn: EventListenerOrEventListenerObject) => {
-        if (typeof fn === "function") listeners.push(fn);
-      },
-    };
+    const { socket, sent } = createFakeSocket();
 
-    attachCollaborationHandlers(clientDoc, fakeSocket, {
+    attachCollaborationHandlers(clientDoc, socket, {
       permission: "read",
       initialDraft: "Draft text",
       onRemoteDocument: () => {},
       onSyncState: () => {},
     });
 
-    for (const listener of listeners) {
-      listener({ data: JSON.stringify({ type: "presence", replay_count: 0 }) } as MessageEvent);
-    }
+    socket.emit("message", { data: JSON.stringify({ type: "presence", replay_count: 0 }) });
 
     expect(clientDoc.getText("markdown").toString()).toBe("Draft text");
     expect(sent).toEqual([]);
+  });
+
+  test("falls back to initialDraft on WebSocket close/error before presence and blocks pre-sync/read-only saves", () => {
+    const clientDoc = new Y.Doc();
+    const { socket, sent } = createFakeSocket();
+    const states: string[] = [];
+    const hydratedStates: boolean[] = [];
+    const remoteDocs: string[] = [];
+
+    attachCollaborationHandlers(clientDoc, socket, {
+      permission: "edit",
+      initialDraft: "Existing note body",
+      onRemoteDocument: (val) => remoteDocs.push(val),
+      onSyncState: (s) => states.push(s),
+      onHydrated: (ready) => hydratedStates.push(ready),
+    });
+
+    // Before hydration, saving must be blocked so an early blur never overwrites disk with ""
+    expect(
+      canPersistCollaborationDraft({ collaborationEnabled: true, permission: "edit", hydrated: false, isSaving: false }),
+    ).toBe(false);
+    // Read-only / comment collaborators must never persist drafts
+    expect(
+      canPersistCollaborationDraft({ collaborationEnabled: true, permission: "read", hydrated: true, isSaving: false }),
+    ).toBe(false);
+
+    // WebSocket closes with 1008 before presence -> restores initialDraft and marks hydrated
+    socket.emit("close");
+    expect(clientDoc.getText("markdown").toString()).toBe("Existing note body");
+    expect(remoteDocs).toEqual(["Existing note body"]);
+    expect(hydratedStates).toEqual([true]);
+    expect(states).toEqual(["offline"]);
+    expect(sent).toEqual([]);
+    expect(
+      canPersistCollaborationDraft({ collaborationEnabled: true, permission: "edit", hydrated: true, isSaving: false }),
+    ).toBe(true);
   });
 });

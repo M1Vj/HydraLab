@@ -89,28 +89,29 @@ class ReproducibilityRedactionFilter:
         parts = path.parts
         if not parts:
             return "excluded-by-default", "empty path is not exportable"
-        posix = "/".join(parts)
-        lower_name = parts[-1].lower()
-        # Match ``.git`` at any depth so a nested/submodule repo's credential
-        # remote URL cannot ride out in the bundle (HL privacy audit H2).
-        if ".git" in parts:
+        lower_parts = tuple(part.lower() for part in parts)
+        lower_posix = "/".join(lower_parts)
+        lower_name = lower_parts[-1]
+        # Match ``.git`` at any depth (case-insensitively) so a nested/submodule
+        # repo's credential remote URL cannot ride out in the bundle (HL privacy audit H2).
+        if ".git" in lower_parts:
             return "git-internals", ".git internals are hard-blocked"
-        if ".hydralab" in parts:
-            idx = parts.index(".hydralab")
-            sub = parts[idx + 1] if idx + 1 < len(parts) else ""
-            sub2 = parts[idx + 2] if idx + 2 < len(parts) else ""
+        if ".hydralab" in lower_parts:
+            idx = lower_parts.index(".hydralab")
+            sub = lower_parts[idx + 1] if idx + 1 < len(lower_parts) else ""
+            sub2 = lower_parts[idx + 2] if idx + 2 < len(lower_parts) else ""
             if sub == "cache" and sub2 == "provider":
                 return "provider-cache", ".hydralab/cache/provider content is hard-blocked"
             if sub == "credentials":
                 return "credentials", "OS credential-store material is hard-blocked"
             return "hydralab-internals", ".hydralab internal state (db/backups/browser/cache/temp/logs/runtime/checkpoints) is hard-blocked"
-        if lower_name == ".netrc" or "/.credentials/" in f"/{posix}/":
+        if lower_name == ".netrc" or "/.credentials/" in f"/{lower_posix}/":
             return "credentials", "credential-store material is hard-blocked"
         if lower_name.startswith(".env") or lower_name in {"credentials", "secrets"}:
             return "secrets", "secret-bearing file is hard-blocked"
         if lower_name.endswith((".pem", ".key", ".p12", ".pfx")):
             return "secrets", "key material is hard-blocked"
-        if posix == "work/chats" or posix.startswith("work/chats/"):
+        if lower_posix == "work/chats" or lower_posix.startswith("work/chats/"):
             return "private-chats", "private chats are excluded unless explicitly opted in"
         return None, None
 

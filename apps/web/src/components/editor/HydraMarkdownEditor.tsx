@@ -81,12 +81,17 @@ export function HydraMarkdownEditor({
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const collaborationRef = useRef<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null } | null>(null);
+  const collabHydratedRef = useRef(!collaboration?.enabled);
+  const applyingRemoteRef = useRef(false);
   const valueRef = useRef(value);
   const fileRefPrev = useRef(fileRef);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
   const isSavingRef = useRef(false);
   const lastEditAtRef = useRef(Date.now());
+  const canEditDocument = !collaboration?.enabled || collaboration.permission === "edit";
+  const canEditRef = useRef(canEditDocument);
+  canEditRef.current = canEditDocument;
   const dataRef = useRef<DecorationData>({ notes, citations, highlights, suggestions, onAcceptSuggestion, onRejectSuggestion });
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
@@ -148,6 +153,7 @@ export function HydraMarkdownEditor({
     const host = hostRef.current;
     if (!host) return;
     const lineSeparator = draft.includes("\r\n") ? "\r\n" : "\n";
+    collabHydratedRef.current = !collaboration?.enabled;
     const collaborationExtensions = buildCollaborationExtensions({
       collaboration,
       draft: valueRef.current,
@@ -157,6 +163,17 @@ export function HydraMarkdownEditor({
         onChangeRef.current(next);
       },
       onSyncState: setRuntimeSyncState,
+      onHydrated: (ready) => {
+        collabHydratedRef.current = ready;
+      },
+      withRemoteSync: (fn) => {
+        applyingRemoteRef.current = true;
+        try {
+          fn();
+        } finally {
+          applyingRemoteRef.current = false;
+        }
+      },
       ref: collaborationRef,
     });
     const view = new EditorView({
@@ -176,14 +193,18 @@ export function HydraMarkdownEditor({
           EditorView.lineWrapping,
           EditorView.domEventHandlers({
             blur: () => {
-              void persistDraft(view.state.doc.toString());
+              if (canEditRef.current) {
+                void persistDraft(view.state.doc.toString());
+              }
               return false;
             },
             keydown: (_event, activeView) => {
               const event = _event as KeyboardEvent;
               if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
                 event.preventDefault();
-                void persistDraft(activeView.state.doc.toString());
+                if (canEditRef.current) {
+                  void persistDraft(activeView.state.doc.toString());
+                }
                 return true;
               }
               if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "e") {
@@ -202,10 +223,12 @@ export function HydraMarkdownEditor({
             const started = performance.now();
             const next = update.state.doc.toString();
             valueRef.current = next;
-            lastEditAtRef.current = Date.now();
             setDraft(next);
-            setSaveState("dirty");
             onChangeRef.current(next);
+            if (!applyingRemoteRef.current && canEditRef.current) {
+              lastEditAtRef.current = Date.now();
+              setSaveState("dirty");
+            }
             requestAnimationFrame(() => setLastLatencyMs(Math.round(performance.now() - started)));
           }),
         ],
@@ -225,7 +248,7 @@ export function HydraMarkdownEditor({
   }, [fileRef, collaboration?.enabled, collaboration?.documentId, collaboration?.projectId, collaboration?.permission]);
 
   useEffect(() => {
-    if (saveState !== "dirty") return;
+    if (saveState !== "dirty" || !canEditDocument) return;
     const id = window.setInterval(() => {
       const elapsedMs = Date.now() - lastEditAtRef.current;
       const state = recoverableAutosaveState({ dirty: saveState === "dirty", focused: document.activeElement?.closest(".cm-editor") != null, elapsedMs });
@@ -234,19 +257,28 @@ export function HydraMarkdownEditor({
       }
     }, 500);
     return () => window.clearInterval(id);
-  }, [saveState]);
+  }, [saveState, canEditDocument]);
 
   function setModeWithAnnouncement(next: EditorMode) {
     setMode(next);
   }
 
   async function persistDraft(content: string) {
-    if (isSavingRef.current) return;
+    if (
+      !canPersistCollaborationDraft({
+        collaborationEnabled: Boolean(collaboration?.enabled),
+        permission: collaboration?.permission ?? "edit",
+        hydrated: collabHydratedRef.current,
+        isSaving: isSavingRef.current,
+      })
+    ) {
+      return;
+    }
     isSavingRef.current = true;
     setSaveState("saving");
     try {
       await onSaveRef.current(content);
-      setSaveState("saved");
+      setSaveState(valueRef.current === content ? "saved" : "dirty");
     } catch (error) {
       console.error(error);
       setSaveState("failed");
@@ -296,7 +328,6 @@ export function HydraMarkdownEditor({
   const canShowPreview = mode === "live" || mode === "split";
   const syncState = collaboration?.enabled ? runtimeSyncState : "offline";
   const presence = collaboration?.enabled ? collaboration.remoteUsers : [];
-  const canEditDocument = !collaboration?.enabled || collaboration.permission === "edit";
   const canComment = Boolean(collaboration?.enabled && collaboration.permission !== "read");
 
   return (
@@ -427,6 +458,18 @@ export function buildCollaborationWsUrl(
   return url.toString();
 }
 
+export function canPersistCollaborationDraft(opts: {
+  collaborationEnabled: boolean;
+  permission: CollaborationPermission;
+  hydrated: boolean;
+  isSaving: boolean;
+}): boolean {
+  if (opts.isSaving) return false;
+  if (opts.collaborationEnabled && opts.permission !== "edit") return false;
+  if (opts.collaborationEnabled && !opts.hydrated) return false;
+  return true;
+}
+
 export function attachCollaborationHandlers(
   doc: Y.Doc,
   socket: Pick<WebSocket, "readyState" | "send" | "addEventListener">,
@@ -435,9 +478,47 @@ export function attachCollaborationHandlers(
     initialDraft: string;
     onRemoteDocument: (value: string) => void;
     onSyncState: (state: SyncState) => void;
+    onHydrated?: (hydrated: boolean) => void;
+    withRemoteSync?: (fn: () => void) => void;
   },
 ) {
   const OPEN_STATE = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+  let hydrated = false;
+  let pendingReplays = 0;
+
+  const applyRemote = (fn: () => void) => {
+    if (options.withRemoteSync) {
+      options.withRemoteSync(fn);
+    } else {
+      fn();
+    }
+  };
+
+  const markHydrated = () => {
+    if (hydrated) return;
+    hydrated = true;
+    options.onHydrated?.(true);
+  };
+
+  const fallbackToLocalDraft = () => {
+    if (!hydrated) {
+      const ytext = doc.getText("markdown");
+      if (ytext.length === 0 && options.initialDraft.length > 0) {
+        applyRemote(() => {
+          doc.transact(() => {
+            ytext.insert(0, options.initialDraft);
+          }, REMOTE_YJS_ORIGIN);
+        });
+        options.onRemoteDocument(options.initialDraft);
+      }
+      markHydrated();
+    }
+    options.onSyncState("offline");
+  };
+
+  socket.addEventListener("close", fallbackToLocalDraft);
+  socket.addEventListener("error", fallbackToLocalDraft);
+
   doc.on("update", (update: Uint8Array, origin: unknown) => {
     if (origin === REMOTE_YJS_ORIGIN || options.permission !== "edit") return;
     if (socket.readyState !== OPEN_STATE) return;
@@ -453,28 +534,45 @@ export function attachCollaborationHandlers(
         replay_count?: number;
       };
       if (payload.type === "document-update" && payload.update) {
-        Y.applyUpdate(doc, base64ToBytes(payload.update), REMOTE_YJS_ORIGIN);
+        applyRemote(() => {
+          Y.applyUpdate(doc, base64ToBytes(payload.update as string), REMOTE_YJS_ORIGIN);
+        });
+        if (pendingReplays > 0) {
+          pendingReplays -= 1;
+        }
+        if (pendingReplays === 0) {
+          markHydrated();
+        }
         options.onRemoteDocument(doc.getText("markdown").toString());
         options.onSyncState("synced");
       }
       if (payload.type === "document-snapshot" && typeof payload.content === "string") {
         const ytext = doc.getText("markdown");
-        doc.transact(() => {
-          ytext.delete(0, ytext.length);
-          ytext.insert(0, payload.content as string);
-        }, REMOTE_YJS_ORIGIN);
+        applyRemote(() => {
+          doc.transact(() => {
+            ytext.delete(0, ytext.length);
+            ytext.insert(0, payload.content as string);
+          }, REMOTE_YJS_ORIGIN);
+        });
+        markHydrated();
         options.onRemoteDocument(payload.content);
         options.onSyncState("synced");
       }
       if (payload.type === "presence") {
         const ytext = doc.getText("markdown");
-        if (payload.replay_count === 0 && ytext.length === 0 && options.initialDraft.length > 0) {
-          doc.transact(
-            () => {
-              ytext.insert(0, options.initialDraft);
-            },
-            options.permission === "edit" ? undefined : REMOTE_YJS_ORIGIN,
-          );
+        pendingReplays = typeof payload.replay_count === "number" && payload.replay_count > 0 ? payload.replay_count : 0;
+        if (pendingReplays === 0) {
+          if (payload.replay_count === 0 && ytext.length === 0 && options.initialDraft.length > 0) {
+            applyRemote(() => {
+              doc.transact(
+                () => {
+                  ytext.insert(0, options.initialDraft);
+                },
+                options.permission === "edit" ? undefined : REMOTE_YJS_ORIGIN,
+              );
+            });
+          }
+          markHydrated();
         }
         options.onSyncState("synced");
       }
@@ -489,12 +587,16 @@ function buildCollaborationExtensions({
   draft,
   onRemoteDocument,
   onSyncState,
+  onHydrated,
+  withRemoteSync,
   ref,
 }: {
   collaboration: CollaborationConfig | undefined;
   draft: string;
   onRemoteDocument: (value: string) => void;
   onSyncState: (state: SyncState) => void;
+  onHydrated: (hydrated: boolean) => void;
+  withRemoteSync: (fn: () => void) => void;
   ref: React.MutableRefObject<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null } | null>;
 }) {
   if (!collaboration?.enabled) return [];
@@ -503,11 +605,14 @@ function buildCollaborationExtensions({
   const awareness = new LocalAwareness(doc);
   const displayName = window.localStorage.getItem("hydra:collaboration:displayName") || "Local researcher";
   awareness.setLocalStateField("user", { name: displayName, color: "#2f81f7", colorLight: "rgba(47, 129, 247, 0.18)" });
-  const socket = openCollaborationSocket(collaboration, doc, draft, onRemoteDocument, onSyncState);
-  if (!socket && draft.length > 0) {
-    doc.transact(() => {
-      ytext.insert(0, draft);
-    }, REMOTE_YJS_ORIGIN);
+  const socket = openCollaborationSocket(collaboration, doc, draft, onRemoteDocument, onSyncState, onHydrated, withRemoteSync);
+  if (!socket) {
+    if (draft.length > 0) {
+      doc.transact(() => {
+        ytext.insert(0, draft);
+      }, REMOTE_YJS_ORIGIN);
+    }
+    onHydrated(true);
   }
   for (const [index, user] of collaboration.remoteUsers.entries()) {
     const cursor = Y.createRelativePositionFromTypeIndex(ytext, 0);
@@ -526,6 +631,8 @@ function openCollaborationSocket(
   initialDraft: string,
   onRemoteDocument: (value: string) => void,
   onSyncState: (state: SyncState) => void,
+  onHydrated: (hydrated: boolean) => void,
+  withRemoteSync: (fn: () => void) => void,
 ) {
   const token = window.localStorage.getItem("hydra:collaboration:sessionToken");
   if (!token) {
@@ -536,13 +643,13 @@ function openCollaborationSocket(
   const socket = new WebSocket(wsUrl);
   onSyncState("connecting");
   socket.addEventListener("open", () => onSyncState("syncing"));
-  socket.addEventListener("close", () => onSyncState("offline"));
-  socket.addEventListener("error", () => onSyncState("offline"));
   attachCollaborationHandlers(doc, socket, {
     permission: collaboration.permission,
     initialDraft,
     onRemoteDocument,
     onSyncState,
+    onHydrated,
+    withRemoteSync,
   });
   return socket;
 }
