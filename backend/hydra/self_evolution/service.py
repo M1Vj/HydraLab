@@ -19,6 +19,7 @@ Hard invariants enforced here:
 
 from __future__ import annotations
 
+import difflib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,7 +151,9 @@ class SelfEvolutionService:
         rows: list[SelfEvolutionChange] = []
         for change in changes:
             category = change.normalized_category()
-            risk_class, risk_reason = classify_diff(category, change.target_path, change.unified_diff)
+            risk_class, risk_reason = self._classify_proposal(
+                category, change.target_path, change.unified_diff, change.new_content
+            )
             trust_level = stamp_trust_level(change.origin_trust, change.justification_trust)
             review_inbox = risk_class == REVIEW_REQUIRED or is_untrusted(trust_level)
             row = SelfEvolutionChange(
@@ -222,7 +225,15 @@ class SelfEvolutionService:
             )
 
         # Protected-field gate: review_required never auto-applies, even Full Access.
-        if row.risk_class == REVIEW_REQUIRED:
+        # Re-classify against current disk state and row.new_content before writing
+        # so a spoofed unified_diff or concurrent file change cannot bypass review.
+        live_risk_class, live_risk_reason = self._classify_proposal(
+            row.category, row.target_path, row.unified_diff, row.new_content
+        )
+        if row.risk_class == REVIEW_REQUIRED or live_risk_class == REVIEW_REQUIRED:
+            row.risk_class = REVIEW_REQUIRED
+            if live_risk_class == REVIEW_REQUIRED:
+                row.risk_reason = live_risk_reason
             row.review_inbox = True
             await self._touch(row)
             raise SelfEvolutionError(
@@ -286,6 +297,35 @@ class SelfEvolutionService:
         if row is None:
             raise SelfEvolutionError(f"change {change_id} not found")
         return row
+
+    def _classify_proposal(
+        self, category: str, target_path: str, unified_diff: str, new_content: str
+    ) -> tuple[str, str]:
+        """Classify both caller-supplied unified_diff and actual disk->new_content diff."""
+        risk_class, risk_reason = classify_diff(category, target_path, unified_diff)
+        if risk_class == REVIEW_REQUIRED:
+            return risk_class, risk_reason
+        existing = ""
+        try:
+            root = self.project_root.resolve()
+            candidate = (root / target_path).resolve()
+            if (candidate == root or candidate.is_relative_to(root)) and candidate.is_file():
+                existing = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            existing = ""
+        computed_diff = "".join(
+            difflib.unified_diff(
+                existing.splitlines(keepends=True),
+                (new_content or "").splitlines(keepends=True),
+                fromfile=f"a/{target_path}",
+                tofile=f"b/{target_path}",
+            )
+        )
+        if computed_diff:
+            computed_risk, computed_reason = classify_diff(category, target_path, computed_diff)
+            if computed_risk == REVIEW_REQUIRED:
+                return computed_risk, computed_reason
+        return risk_class, risk_reason
 
     def _write_target(self, row: SelfEvolutionChange) -> None:
         root = self.project_root.resolve()

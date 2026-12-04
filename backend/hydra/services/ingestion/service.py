@@ -152,6 +152,10 @@ class IngestionService:
             await self._rollback_artifacts(session, written_paths)
             await self._fail_job(session, job, "failed", str(exc))
             return {"state": "failed", "job_id": job.id, "artifacts": [], "reason": str(exc)}
+        except Exception as exc:
+            await self._rollback_artifacts(session, written_paths)
+            await self._fail_job(session, job, "failed", str(exc) or exc.__class__.__name__)
+            return {"state": "failed", "job_id": job.id, "artifacts": [], "reason": str(exc) or exc.__class__.__name__}
 
     def _convert(self, source: IngestionSource) -> ArtifactSet:
         try:

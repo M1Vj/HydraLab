@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import posixpath
 from typing import Any
 
 # Conservative allowlist (DEC-2 / Section 33): only these leave the machine by default.
@@ -58,19 +59,32 @@ class HardBlockedError(Exception):
 
 
 def _is_hard_blocked(item: SendScopeItem, ignored_paths: list[str]) -> str | None:
-    path = (item.id_or_path or "").lower()
+    raw = (item.id_or_path or "").replace("\\", "/").strip().lower()
+    normalized = posixpath.normpath(raw).lstrip("/") if raw else ""
+    if normalized == ".":
+        normalized = ""
+    parts = [part for part in normalized.split("/") if part and part != "."]
+    basename = parts[-1] if parts else ""
     if item.locator.get("incognito") or item.locator.get("private"):
         return "private/incognito browser data cannot be sent to a provider"
     if item.ref_type in {"secret", "credential"}:
         return f"{item.ref_type} is a hard-blocked category"
-    if path.endswith(HARD_BLOCK_SUFFIXES):
+    if basename.startswith(".env") or normalized.endswith(HARD_BLOCK_SUFFIXES):
         return f"{item.id_or_path} is a credential/secret file and is a hard-blocked category"
-    if any(token in path for token in HARD_BLOCK_TOKENS):
+    if any(token in normalized for token in HARD_BLOCK_TOKENS):
         return f"{item.id_or_path} matches a hard-blocked credential pattern"
+    if ".git" in parts:
+        return f"{item.id_or_path} is inside an ignored path (.git)"
     for ignored in [*DEFAULT_IGNORED, *ignored_paths]:
-        ignored = ignored.lower().strip("/")
-        if ignored and (path == ignored or path.startswith(ignored + "/")):
-            return f"{item.id_or_path} is inside an ignored path ({ignored})"
+        ignored_norm = posixpath.normpath(ignored.replace("\\", "/").strip().lower()).lstrip("/")
+        if not ignored_norm or ignored_norm == ".":
+            continue
+        if (
+            normalized == ignored_norm
+            or normalized.startswith(ignored_norm + "/")
+            or f"/{ignored_norm}/" in f"/{normalized}/"
+        ):
+            return f"{item.id_or_path} is inside an ignored path ({ignored_norm})"
     return None
 
 

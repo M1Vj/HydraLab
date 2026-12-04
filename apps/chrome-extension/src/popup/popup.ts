@@ -24,9 +24,17 @@ saveButton.addEventListener("click", async () => {
 
 configureButton.addEventListener("click", async () => {
   const descriptorText = prompt("Paste <app-data>/runtime/backend.json contents, or leave blank for 127.0.0.1:8765 dev defaults.");
+  if (descriptorText === null) {
+    return;
+  }
   let descriptor: RuntimeDescriptor | undefined;
-  if (descriptorText?.trim()) {
-    descriptor = JSON.parse(descriptorText) as RuntimeDescriptor;
+  if (descriptorText.trim()) {
+    try {
+      descriptor = JSON.parse(descriptorText) as RuntimeDescriptor;
+    } catch {
+      resultEl.textContent = JSON.stringify({ error: "Invalid runtime descriptor JSON." }, null, 2);
+      return;
+    }
   }
   const response = await chrome.runtime.sendMessage({
     type: "hydralab.configureRuntime",

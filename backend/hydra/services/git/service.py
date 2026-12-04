@@ -27,6 +27,40 @@ DESTRUCTIVE_SUBCOMMANDS: frozenset[str] = frozenset(
     {"reset", "checkout", "clean", "rebase", "merge", "push"}
 )
 
+# Command-executing / config-injecting Git options forbidden on destructive ops (DEC-6).
+_FORBIDDEN_GIT_FLAG_PREFIXES: tuple[str, ...] = (
+    "-x",
+    "--exec",
+    "--exec-path",
+    "--receive-pack",
+    "--upload-pack",
+    "-c",
+    "--config",
+    "--config-env",
+    "--ext-diff",
+    "--textconv",
+    "--git-dir",
+    "--work-tree",
+    "--template",
+    "--hooks",
+)
+
+
+def _validate_destructive_args(subcommand: str, args: list[str]) -> None:
+    for arg in args:
+        text = str(arg or "")
+        if not text:
+            continue
+        if any(text == flag or text.startswith(f"{flag}=") for flag in _FORBIDDEN_GIT_FLAG_PREFIXES):
+            raise GitError(f"disallowed git option for {subcommand}: {text}")
+        # Catch short-flag clusters such as `-ix` (rebase --interactive --exec) or `-c...`
+        if text.startswith("-") and not text.startswith("--") and len(text) > 1:
+            short_chars = text[1:]
+            if subcommand == "rebase" and "x" in short_chars:
+                raise GitError(f"disallowed git option for {subcommand}: {text}")
+            if short_chars.startswith("c"):
+                raise GitError(f"disallowed git option for {subcommand}: {text}")
+
 
 class GitError(RuntimeError):
     pass
@@ -124,8 +158,10 @@ class GitService:
         """Record a commit. Only ever called from an explicit user click (HL-GIT-03)."""
         if not message.strip():
             raise GitError("commit message required")
-        add_target = paths if paths else ["-A"]
-        self._run(["add", *add_target])
+        if paths:
+            self._run(["add", "--", *paths])
+        else:
+            self._run(["add", "-A"])
         result = self._run([*self._identity_flags(), "commit", "-m", message])
         if not result.ok:
             raise GitError(result.stderr.strip() or "commit failed")
@@ -155,7 +191,12 @@ class GitService:
         # Resolve the target ref to a concrete commit BEFORE the checkpoint so the
         # checkpoint (which advances HEAD) cannot capture the edit we are about to
         # discard as the "previous version".
-        resolved = self._run(["rev-parse", ref]).stdout.strip() or ref
+        if str(ref or "").startswith("-"):
+            raise GitError(f"invalid git ref: {ref}")
+        rev = self._run(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
+        if not rev.ok or not rev.stdout.strip():
+            raise GitError(rev.stderr.strip() or f"unknown git ref: {ref}")
+        resolved = rev.stdout.strip()
         checkpoint = self.checkpoint(f"before restore {path}")
         result = self._run(["checkout", resolved, "--", path])
         if not result.ok:
@@ -168,6 +209,7 @@ class GitService:
             raise GitError(f"not a recognized destructive git op: {subcommand}")
         if not approved:
             raise GitError("destructive git operation requires explicit UI approval")
+        _validate_destructive_args(subcommand, args)
         result = self._run([subcommand, *args])
         if not result.ok:
             raise GitError(result.stderr.strip() or f"{subcommand} failed")

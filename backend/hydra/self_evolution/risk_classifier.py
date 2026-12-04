@@ -110,6 +110,9 @@ def _basename(path: str) -> str:
     return str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
 
 
+_PROTECTED_CONTEXT_FILES_LOWER: frozenset[str] = frozenset(name.lower() for name in PROTECTED_CONTEXT_FILES)
+
+
 def classify_diff(category: str, target_path: str, unified_diff: str) -> tuple[str, str]:
     """Classify one diff.
 
@@ -125,8 +128,8 @@ def classify_diff(category: str, target_path: str, unified_diff: str) -> tuple[s
     del category  # intentionally unused — see docstring
     changed = _changed_lines(unified_diff)
 
-    # A protected context file is review-only regardless of category.
-    if _basename(target_path) in PROTECTED_CONTEXT_FILES:
+    # A protected context file is review-only regardless of category or case.
+    if _basename(target_path).lower() in _PROTECTED_CONTEXT_FILES_LOWER:
         return REVIEW_REQUIRED, f"protected context file {_basename(target_path)}"
 
     # Skill descriptor capability/permission fields (skill_capability_field).

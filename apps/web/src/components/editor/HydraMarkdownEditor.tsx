@@ -8,6 +8,7 @@ import { Decoration, DecorationSet, EditorView, keymap, ViewPlugin, ViewUpdate, 
 import * as Y from "yjs";
 import { yCollab } from "y-codemirror.next";
 import { commandRegistry } from "../../core/commands";
+import { API_BASE_URL } from "../../lib/api";
 import {
   applyInlineSuggestion,
   buildSelectionContext,
@@ -81,8 +82,14 @@ export function HydraMarkdownEditor({
   const viewRef = useRef<EditorView | null>(null);
   const collaborationRef = useRef<{ doc: Y.Doc; awareness: LocalAwareness; socket: WebSocket | null } | null>(null);
   const valueRef = useRef(value);
+  const fileRefPrev = useRef(fileRef);
+  const onChangeRef = useRef(onChange);
+  const onSaveRef = useRef(onSave);
+  const isSavingRef = useRef(false);
   const lastEditAtRef = useRef(Date.now());
   const dataRef = useRef<DecorationData>({ notes, citations, highlights, suggestions, onAcceptSuggestion, onRejectSuggestion });
+  onChangeRef.current = onChange;
+  onSaveRef.current = onSave;
   const [mode, setMode] = useState<EditorMode>("live");
   const [draft, setDraft] = useState(value);
   const [saveState, setSaveState] = useState<SaveState>("saved");
@@ -102,9 +109,14 @@ export function HydraMarkdownEditor({
   });
 
   useEffect(() => {
+    const fileChanged = fileRefPrev.current !== fileRef;
+    fileRefPrev.current = fileRef;
+    const isLocalEcho = !fileChanged && value === valueRef.current;
     valueRef.current = value;
     setDraft(value);
-    setSaveState("saved");
+    if (!isLocalEcho) {
+      setSaveState("saved");
+    }
     if (viewRef.current && viewRef.current.state.doc.toString() !== value) {
       viewRef.current.dispatch({
         changes: { from: 0, to: viewRef.current.state.doc.length, insert: value },
@@ -138,11 +150,11 @@ export function HydraMarkdownEditor({
     const lineSeparator = draft.includes("\r\n") ? "\r\n" : "\n";
     const collaborationExtensions = buildCollaborationExtensions({
       collaboration,
-      draft,
+      draft: valueRef.current,
       onRemoteDocument: (next) => {
         valueRef.current = next;
         setDraft(next);
-        onChange(next);
+        onChangeRef.current(next);
       },
       onSyncState: setRuntimeSyncState,
       ref: collaborationRef,
@@ -150,7 +162,7 @@ export function HydraMarkdownEditor({
     const view = new EditorView({
       parent: host,
       state: EditorState.create({
-        doc: draft,
+        doc: collaboration?.enabled ? collaborationRef.current?.doc.getText("markdown").toString() ?? valueRef.current : valueRef.current,
         extensions: [
           EditorState.lineSeparator.of(lineSeparator),
           history(),
@@ -193,7 +205,7 @@ export function HydraMarkdownEditor({
             lastEditAtRef.current = Date.now();
             setDraft(next);
             setSaveState("dirty");
-            onChange(next);
+            onChangeRef.current(next);
             requestAnimationFrame(() => setLastLatencyMs(Math.round(performance.now() - started)));
           }),
         ],
@@ -210,7 +222,7 @@ export function HydraMarkdownEditor({
     // Deliberately NOT depending on notes/citations/highlights/suggestions: those
     // update decorations in place via the ref + redecorate effect above. Rebuild
     // the view only when the document identity or collaboration session changes.
-  }, [fileRef, collaboration?.enabled, collaboration?.documentId, collaboration?.projectId]);
+  }, [fileRef, collaboration?.enabled, collaboration?.documentId, collaboration?.projectId, collaboration?.permission]);
 
   useEffect(() => {
     if (saveState !== "dirty") return;
@@ -229,14 +241,17 @@ export function HydraMarkdownEditor({
   }
 
   async function persistDraft(content: string) {
-    if (saveState === "saving") return;
+    if (isSavingRef.current) return;
+    isSavingRef.current = true;
     setSaveState("saving");
     try {
-      await onSave(content);
+      await onSaveRef.current(content);
       setSaveState("saved");
     } catch (error) {
       console.error(error);
       setSaveState("failed");
+    } finally {
+      isSavingRef.current = false;
     }
   }
 
@@ -393,6 +408,82 @@ export function HydraMarkdownEditor({
   }
 }
 
+const REMOTE_YJS_ORIGIN = Symbol("hydra-remote-yjs-update");
+
+export function buildCollaborationWsUrl(
+  projectId: string,
+  documentId: string,
+  token: string,
+  apiBaseUrl: string = API_BASE_URL,
+  locationHref: string = typeof window !== "undefined" ? window.location.href : "http://127.0.0.1:8765/",
+): string {
+  const path = `/api/collaboration/ws/${encodeURIComponent(projectId)}/${encodeURIComponent(documentId)}`;
+  const normalizedBase = apiBaseUrl.replace(/\/$/, "");
+  const isAbsoluteApi = /^https?:\/\//i.test(normalizedBase);
+  const baseOrigin = isAbsoluteApi ? new URL(normalizedBase).origin : locationHref;
+  const url = new URL(path, baseOrigin);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("token", token);
+  return url.toString();
+}
+
+export function attachCollaborationHandlers(
+  doc: Y.Doc,
+  socket: Pick<WebSocket, "readyState" | "send" | "addEventListener">,
+  options: {
+    permission: CollaborationPermission;
+    initialDraft: string;
+    onRemoteDocument: (value: string) => void;
+    onSyncState: (state: SyncState) => void;
+  },
+) {
+  const OPEN_STATE = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+  doc.on("update", (update: Uint8Array, origin: unknown) => {
+    if (origin === REMOTE_YJS_ORIGIN || options.permission !== "edit") return;
+    if (socket.readyState !== OPEN_STATE) return;
+    socket.send(JSON.stringify({ type: "document-update", update: bytesToBase64(update) }));
+  });
+  socket.addEventListener("message", (event: Event) => {
+    try {
+      const data = (event as MessageEvent).data;
+      const payload = JSON.parse(String(data)) as {
+        type?: string;
+        update?: string;
+        content?: string;
+        replay_count?: number;
+      };
+      if (payload.type === "document-update" && payload.update) {
+        Y.applyUpdate(doc, base64ToBytes(payload.update), REMOTE_YJS_ORIGIN);
+        options.onRemoteDocument(doc.getText("markdown").toString());
+        options.onSyncState("synced");
+      }
+      if (payload.type === "document-snapshot" && typeof payload.content === "string") {
+        const ytext = doc.getText("markdown");
+        doc.transact(() => {
+          ytext.delete(0, ytext.length);
+          ytext.insert(0, payload.content as string);
+        }, REMOTE_YJS_ORIGIN);
+        options.onRemoteDocument(payload.content);
+        options.onSyncState("synced");
+      }
+      if (payload.type === "presence") {
+        const ytext = doc.getText("markdown");
+        if (payload.replay_count === 0 && ytext.length === 0 && options.initialDraft.length > 0) {
+          doc.transact(
+            () => {
+              ytext.insert(0, options.initialDraft);
+            },
+            options.permission === "edit" ? undefined : REMOTE_YJS_ORIGIN,
+          );
+        }
+        options.onSyncState("synced");
+      }
+    } catch (error) {
+      console.error(error);
+    }
+  });
+}
+
 function buildCollaborationExtensions({
   collaboration,
   draft,
@@ -409,10 +500,15 @@ function buildCollaborationExtensions({
   if (!collaboration?.enabled) return [];
   const doc = new Y.Doc();
   const ytext = doc.getText("markdown");
-  ytext.insert(0, draft);
   const awareness = new LocalAwareness(doc);
   const displayName = window.localStorage.getItem("hydra:collaboration:displayName") || "Local researcher";
   awareness.setLocalStateField("user", { name: displayName, color: "#2f81f7", colorLight: "rgba(47, 129, 247, 0.18)" });
+  const socket = openCollaborationSocket(collaboration, doc, draft, onRemoteDocument, onSyncState);
+  if (!socket && draft.length > 0) {
+    doc.transact(() => {
+      ytext.insert(0, draft);
+    }, REMOTE_YJS_ORIGIN);
+  }
   for (const [index, user] of collaboration.remoteUsers.entries()) {
     const cursor = Y.createRelativePositionFromTypeIndex(ytext, 0);
     awareness.setRemoteState(10_000 + index, {
@@ -420,7 +516,6 @@ function buildCollaborationExtensions({
       cursor: { anchor: cursor, head: cursor },
     });
   }
-  const socket = openCollaborationSocket(collaboration, doc, onRemoteDocument, onSyncState);
   ref.current = { doc, awareness, socket };
   return [yCollab(ytext, awareness, { undoManager: new Y.UndoManager(ytext) })];
 }
@@ -428,6 +523,7 @@ function buildCollaborationExtensions({
 function openCollaborationSocket(
   collaboration: CollaborationConfig,
   doc: Y.Doc,
+  initialDraft: string,
   onRemoteDocument: (value: string) => void,
   onSyncState: (state: SyncState) => void,
 ) {
@@ -436,40 +532,17 @@ function openCollaborationSocket(
     onSyncState("offline");
     return null;
   }
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = new URL(`/api/collaboration/ws/${encodeURIComponent(collaboration.projectId)}/${encodeURIComponent(collaboration.documentId)}`, window.location.href);
-  url.protocol = protocol;
-  url.searchParams.set("token", token);
-  const socket = new WebSocket(url);
+  const wsUrl = buildCollaborationWsUrl(collaboration.projectId, collaboration.documentId, token);
+  const socket = new WebSocket(wsUrl);
   onSyncState("connecting");
   socket.addEventListener("open", () => onSyncState("syncing"));
   socket.addEventListener("close", () => onSyncState("offline"));
   socket.addEventListener("error", () => onSyncState("offline"));
-  doc.on("update", (update: Uint8Array) => {
-    if (socket.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify({ type: "document-update", update: bytesToBase64(update) }));
-  });
-  socket.addEventListener("message", (event) => {
-    try {
-      const payload = JSON.parse(String(event.data)) as { type?: string; update?: string; content?: string };
-      if (payload.type === "document-update" && payload.update) {
-        Y.applyUpdate(doc, base64ToBytes(payload.update));
-        onRemoteDocument(doc.getText("markdown").toString());
-        onSyncState("synced");
-      }
-      if (payload.type === "document-snapshot" && typeof payload.content === "string") {
-        const ytext = doc.getText("markdown");
-        ytext.delete(0, ytext.length);
-        ytext.insert(0, payload.content);
-        onRemoteDocument(payload.content);
-        onSyncState("synced");
-      }
-      if (payload.type === "presence") {
-        onSyncState("synced");
-      }
-    } catch (error) {
-      console.error(error);
-    }
+  attachCollaborationHandlers(doc, socket, {
+    permission: collaboration.permission,
+    initialDraft,
+    onRemoteDocument,
+    onSyncState,
   });
   return socket;
 }

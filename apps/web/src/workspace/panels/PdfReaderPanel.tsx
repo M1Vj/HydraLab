@@ -19,6 +19,8 @@ export function PdfReaderPanel({ config, announce }: PanelComponentProps) {
   const textLayerRef = useRef<HTMLDivElement>(null);
   const textLayerInstance = useRef<pdfjsLib.TextLayer | null>(null);
   const lifecycle = useRef(new PdfLifecycle());
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
   const [readerState, setReaderState] = useState<ReaderState>("empty");
   const [error, setError] = useState<Error | null>(null);
@@ -40,8 +42,12 @@ export function PdfReaderPanel({ config, announce }: PanelComponentProps) {
 
   // Destroy the pdf.js document + any in-flight render task on unmount (memory safety).
   useEffect(() => {
+    mountedRef.current = true;
     const owner = lifecycle.current;
-    return () => owner.destroy();
+    return () => {
+      mountedRef.current = false;
+      owner.destroy();
+    };
   }, []);
 
   // Load sidecar annotations when opened via a source ("go to origin").
@@ -125,18 +131,22 @@ export function PdfReaderPanel({ config, announce }: PanelComponentProps) {
     setReaderState("loading");
     setError(null);
     setDocumentTitle(file.name);
+    const loadSeq = ++loadSeqRef.current;
     try {
       const data = new Uint8Array(await file.arrayBuffer());
-      // The loading task owns the worker transport; destroying it aborts network
-      // work and releases the document (PDFDocumentProxy has no destroy of its own).
+      if (!mountedRef.current || loadSeq !== loadSeqRef.current) return;
+      // Register the loading task BEFORE awaiting so unmount or a newer load
+      // always cancels/destroys the worker transport without leaking it.
       const loadingTask = pdfjsLib.getDocument({ data });
-      const loaded = await loadingTask.promise;
       lifecycle.current.setDocument(loadingTask);
+      const loaded = await loadingTask.promise;
+      if (!mountedRef.current || loadSeq !== loadSeqRef.current) return;
       setDocumentProxy(loaded);
       setPage(1);
       setPageCount(loaded.numPages);
       announce(`Opened ${file.name}`);
     } catch (reason) {
+      if (!mountedRef.current || loadSeq !== loadSeqRef.current) return;
       setReaderState("failure");
       setError(reason instanceof Error ? reason : new Error("Unable to open PDF"));
     }

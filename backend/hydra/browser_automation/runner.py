@@ -257,11 +257,20 @@ class AutonomousBrowserResearchRunner:
                 task_group_id=request.task_id,
                 has_password_field=bool(getattr(page, "has_password_field", False)),
                 has_payment_field=bool(getattr(page, "has_payment_field", False)),
+                automation_blocked=bool(getattr(page, "automation_blocked", False)),
             )
         )
         if decision.allowed:
             return False
         redirected = host_for_url(landed_url) != declared_host
+        if decision.status == "site-blocks-automation":
+            await self.repo.append_step(
+                run_id,
+                kind="browser.official-api-fallback",
+                status=StepStatus.COMPLETED.value,
+                summary=f"site blocks automation; switch to {decision.fallback_provider}",
+                payload={"host": decision.host, "provider": decision.fallback_provider, "url": landed_url},
+            )
         if decision.status == "needs-approval":
             reason = f"post-redirect host {decision.host} was not pre-approved for this run"
         else:

@@ -95,12 +95,15 @@ class ReproducibilityRedactionFilter:
         # remote URL cannot ride out in the bundle (HL privacy audit H2).
         if ".git" in parts:
             return "git-internals", ".git internals are hard-blocked"
-        if parts[0] == ".hydralab" and len(parts) > 2 and parts[1] == "cache" and parts[2] == "provider":
-            return "provider-cache", ".hydralab/cache/provider content is hard-blocked"
-        if parts[0] == ".hydralab" and len(parts) > 1 and parts[1] in {"cache", "temp", "logs", "runtime", "indexes"}:
-            return "hydralab-internals", ".hydralab cache/temp/log/runtime/index data is hard-blocked"
-        if parts[0] == ".hydralab" and len(parts) > 1 and parts[1] == "credentials":
-            return "credentials", "OS credential-store material is hard-blocked"
+        if ".hydralab" in parts:
+            idx = parts.index(".hydralab")
+            sub = parts[idx + 1] if idx + 1 < len(parts) else ""
+            sub2 = parts[idx + 2] if idx + 2 < len(parts) else ""
+            if sub == "cache" and sub2 == "provider":
+                return "provider-cache", ".hydralab/cache/provider content is hard-blocked"
+            if sub == "credentials":
+                return "credentials", "OS credential-store material is hard-blocked"
+            return "hydralab-internals", ".hydralab internal state (db/backups/browser/cache/temp/logs/runtime/checkpoints) is hard-blocked"
         if lower_name == ".netrc" or "/.credentials/" in f"/{posix}/":
             return "credentials", "credential-store material is hard-blocked"
         if lower_name.startswith(".env") or lower_name in {"credentials", "secrets"}:

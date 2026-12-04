@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ruamel.yaml import YAML
+from ruamel.yaml import YAML, YAMLError
 
 _yaml = YAML(typ="safe")
 
@@ -85,7 +85,10 @@ def parse_skill_file(text: str) -> tuple[dict[str, Any], str]:
     parts = text.split("---", 2)
     if len(parts) < 3:
         return {}, text
-    front_matter = _yaml.load(io.StringIO(parts[1])) or {}
+    try:
+        front_matter = _yaml.load(io.StringIO(parts[1])) or {}
+    except YAMLError as exc:
+        return {"__yaml_error__": str(exc)}, parts[2]
     body = parts[2]
     if not isinstance(front_matter, dict):
         front_matter = {}
@@ -94,6 +97,8 @@ def parse_skill_file(text: str) -> tuple[dict[str, Any], str]:
 
 def validate_skill(front_matter: dict[str, Any], body: str, *, expected_scope: str | None = None) -> str | None:
     """Return a disable reason if invalid, else None."""
+    if "__yaml_error__" in front_matter:
+        return f"invalid YAML front matter: {front_matter['__yaml_error__']}"
     missing_fields = [key for key in REQUIRED_FRONT_MATTER if key not in front_matter]
     if missing_fields:
         return f"missing required front matter: {', '.join(missing_fields)}"
@@ -109,11 +114,20 @@ def validate_skill(front_matter: dict[str, Any], body: str, *, expected_scope: s
 
 
 def _skill_from_text(
-    text: str, path: Path, expected_scope: str, *, fallback_stem: str | None = None, edited: bool = False
+    text: str,
+    path: Path,
+    expected_scope: str,
+    *,
+    fallback_stem: str | None = None,
+    edited: bool = False,
+    anchor_id: str | None = None,
 ) -> LoadedSkill:
     front_matter, body = parse_skill_file(text)
     reason = validate_skill(front_matter, body, expected_scope=expected_scope)
-    skill_id = str(front_matter.get("id") or fallback_stem or path.stem)
+    declared_id = str(front_matter.get("id") or "")
+    if anchor_id and declared_id and declared_id != anchor_id and reason is None:
+        reason = f"skill id mismatch: expected {anchor_id}, got {declared_id}"
+    skill_id = anchor_id or declared_id or fallback_stem or path.stem
     enabled_default = bool(front_matter.get("enabled_by_default", False))
     return LoadedSkill(
         id=skill_id,
@@ -220,7 +234,12 @@ def load_skill_registry(
             entry = state.get(skill.id)
             if entry and entry.get("text"):
                 skill = _skill_from_text(
-                    str(entry["text"]), path, scope, fallback_stem=skill.id, edited=True
+                    str(entry["text"]),
+                    path,
+                    scope,
+                    fallback_stem=skill.id,
+                    edited=True,
+                    anchor_id=skill.id,
                 )
             if entry:
                 skill = _apply_state(skill, entry)
@@ -254,6 +273,9 @@ def edit_skill_text(state_dir: Path, skill_id: str, text: str) -> str | None:
     """Persist an edited skill body/front matter. Returns a validation error or None."""
     front_matter, body = parse_skill_file(text)
     reason = validate_skill(front_matter, body)
+    declared_id = str(front_matter.get("id") or "")
+    if reason is None and declared_id and declared_id != skill_id:
+        reason = f"skill id mismatch: expected {skill_id}, got {declared_id}"
     state = load_skill_state(state_dir)
     entry = state.setdefault(skill_id, {})
     entry["text"] = text

@@ -1,4 +1,5 @@
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -43,8 +44,9 @@ class AutonomousBrowserRunStartRequest(BaseModel):
     @classmethod
     def validate_start_urls(cls, value: list[str]) -> list[str]:
         for url in value:
-            if "://" not in url:
-                raise ValueError("url must include a scheme")
+            parsed = urlparse(str(url))
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                raise ValueError("url must use http(s) scheme with a non-empty host")
         return value
 
 

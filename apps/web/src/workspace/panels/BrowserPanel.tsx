@@ -74,10 +74,18 @@ export function BrowserPanel({ config, announce }: PanelComponentProps) {
     }
   }
 
-  async function updatePermission(next: BrowserPermissionState) {
-    setPermission(next);
-    await setBrowserHostPermission(PROJECT_ID, host, next);
-    announce(`Browser host permission set to ${next}`);
+  async function updatePermission(next: BrowserPermissionState, targetHost = host) {
+    const normalizedHost = targetHost.trim();
+    if (!normalizedHost) return;
+    try {
+      await setBrowserHostPermission(PROJECT_ID, normalizedHost, next);
+      setHost(normalizedHost);
+      setPermission(next);
+      setHostPrompt((current) => (current?.host === normalizedHost ? null : current));
+      announce(`Browser host permission for ${normalizedHost} set to ${next}`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error(String(caught)));
+    }
   }
 
   async function startRun() {
@@ -169,7 +177,7 @@ export function BrowserPanel({ config, announce }: PanelComponentProps) {
                     key={choice}
                     onClick={() => {
                       const next = choice === "Always allow this host" ? "always_allow_host" : choice === "Decline/block this host" ? "blocked" : "allow_for_task";
-                      void updatePermission(next);
+                      void updatePermission(next, hostPrompt.host);
                     }}
                   >
                     {choice}

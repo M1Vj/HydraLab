@@ -70,7 +70,7 @@ def text_contains_secret(text: str) -> bool:
 _OPT_IN_PREFIXES = {
     "chats": ("work/chats",),
     "agent_logs": ("work/agent-logs", ".hydralab/agent-logs"),
-    "browser_snapshots": ("work/browser", "sources/browser"),
+    "browser_snapshots": ("work/browser", "sources/browser", ".hydralab/browser"),
     "annotations": ("annotations",),
 }
 
@@ -113,18 +113,22 @@ def should_exclude(relative_path: str, options: Optional[ExportOptions] = None) 
     # (HL privacy audit H2).
     if any(part in _ALWAYS_EXCLUDED_DIRS for part in parts):
         return True
-    for index, part in enumerate(parts):
-        if part == ".hydralab" and index + 1 < len(parts) and parts[index + 1] in _HYDRALAB_EXCLUDED:
-            return True
     if _is_secret_file(parts[-1]):
         return True
     posix = "/".join(parts)
     enabled = options.enabled_categories()
+    opted_in_hydralab = False
     for category, prefixes in _OPT_IN_PREFIXES.items():
         for prefix in prefixes:
             if posix == prefix or posix.startswith(prefix + "/") or f"/{prefix}/" in f"/{posix}":
                 if category not in enabled:
                     return True
+                if prefix.startswith(".hydralab/"):
+                    opted_in_hydralab = True
+    # Exclude all internal .hydralab/ state by default (DBs, backups, credentials,
+    # checkpoints, caches, skill-state, browser snapshots unless explicitly opted in).
+    if ".hydralab" in parts and not opted_in_hydralab:
+        return True
     return False
 
 

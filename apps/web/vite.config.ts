@@ -9,7 +9,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     proxy: {
-      "/api": backendTarget,
+      "/api": {
+        target: backendTarget,
+        ws: true,
+      },
     },
   },
   build: {
