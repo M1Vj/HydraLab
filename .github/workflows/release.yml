@@ -19,6 +19,11 @@ jobs:
   build:
     name: Build frontend-bundled sdist + wheel
     runs-on: ubuntu-latest
+    outputs:
+      sdist-name: ${{ steps.package-hashes.outputs.sdist-name }}
+      wheel-name: ${{ steps.package-hashes.outputs.wheel-name }}
+      sdist-sha: ${{ steps.package-hashes.outputs.sdist-sha }}
+      wheel-sha: ${{ steps.package-hashes.outputs.wheel-sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -37,6 +42,27 @@ jobs:
 
       - name: Build distributables (web UI bundled)
         run: uv run python scripts/build_release.py
+
+      - name: Record built package digests
+        id: package-hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          sdists=(dist/*.tar.gz)
+          wheels=(dist/*.whl)
+          [[ "${#files[@]}" == 2 && "${#sdists[@]}" == 1 && "${#wheels[@]}" == 1 ]]
+          sdist="${sdists[0]}"
+          wheel="${wheels[0]}"
+          sdist_name="${sdist##*/}"
+          wheel_name="${wheel##*/}"
+          [[ "$sdist_name" =~ ^hydralab-[A-Za-z0-9.+_-]+\.tar\.gz$ ]]
+          [[ "$wheel_name" =~ ^hydralab-[A-Za-z0-9.+_-]+\.whl$ ]]
+          [[ -f "$sdist" && ! -L "$sdist" && -f "$wheel" && ! -L "$wheel" ]]
+          sdist_sha=$(sha256sum -- "$sdist")
+          wheel_sha=$(sha256sum -- "$wheel")
+          printf 'sdist-name=%s\nwheel-name=%s\nsdist-sha=%s\nwheel-sha=%s\n' "$sdist_name" "$wheel_name" "${sdist_sha%% *}" "${wheel_sha%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -58,6 +84,27 @@ jobs:
           name: dist
           path: dist
 
+      - name: Verify transferred package digests
+        shell: bash
+        env:
+          SDIST_NAME: ${{ needs.build.outputs.sdist-name }}
+          WHEEL_NAME: ${{ needs.build.outputs.wheel-name }}
+          SDIST_SHA: ${{ needs.build.outputs.sdist-sha }}
+          WHEEL_SHA: ${{ needs.build.outputs.wheel-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SDIST_NAME" =~ ^hydralab-[A-Za-z0-9.+_-]+\.tar\.gz$ ]]
+          [[ "$WHEEL_NAME" =~ ^hydralab-[A-Za-z0-9.+_-]+\.whl$ ]]
+          [[ "$SDIST_SHA" =~ ^[0-9a-f]{64}$ && "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ -d dist && ! -L dist ]]
+          shopt -s dotglob nullglob
+          files=(dist/*)
+          [[ "${#files[@]}" == 2 ]]
+          sdist="dist/$SDIST_NAME"
+          wheel="dist/$WHEEL_NAME"
+          [[ -f "$sdist" && ! -L "$sdist" && -f "$wheel" && ! -L "$wheel" ]]
+          printf '%s  %s\n' "$SDIST_SHA" "$sdist" "$WHEEL_SHA" "$wheel" | sha256sum --check --strict
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
@@ -73,6 +120,27 @@ jobs:
         with:
           name: dist
           path: dist
+
+      - name: Verify transferred package digests
+        shell: bash
+        env:
+          SDIST_NAME: ${{ needs.build.outputs.sdist-name }}
+          WHEEL_NAME: ${{ needs.build.outputs.wheel-name }}
+          SDIST_SHA: ${{ needs.build.outputs.sdist-sha }}
+          WHEEL_SHA: ${{ needs.build.outputs.wheel-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SDIST_NAME" =~ ^hydralab-[A-Za-z0-9.+_-]+\.tar\.gz$ ]]
+          [[ "$WHEEL_NAME" =~ ^hydralab-[A-Za-z0-9.+_-]+\.whl$ ]]
+          [[ "$SDIST_SHA" =~ ^[0-9a-f]{64}$ && "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ -d dist && ! -L dist ]]
+          shopt -s dotglob nullglob
+          files=(dist/*)
+          [[ "${#files[@]}" == 2 ]]
+          sdist="dist/$SDIST_NAME"
+          wheel="dist/$WHEEL_NAME"
+          [[ -f "$sdist" && ! -L "$sdist" && -f "$wheel" && ! -L "$wheel" ]]
+          printf '%s  %s\n' "$SDIST_SHA" "$sdist" "$WHEEL_SHA" "$wheel" | sha256sum --check --strict
 
       - name: Create or update the GitHub Release
         env:
