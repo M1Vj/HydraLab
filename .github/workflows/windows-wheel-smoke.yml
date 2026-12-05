@@ -11,6 +11,9 @@ on:
       - 'uv.lock'
       - 'package.json'
       - 'bun.lock'
+      - 'apps/web/**'
+      - 'apps/chrome-extension/**'
+      - 'backend/hydra/**'
 
 permissions:
   contents: read
