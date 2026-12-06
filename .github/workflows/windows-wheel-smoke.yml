@@ -8,6 +8,7 @@ on:
       - 'scripts/build_release.py'
       - 'scripts/smoke_installed_wheel.py'
       - 'pyproject.toml'
+      - 'README.md'
       - 'uv.lock'
       - 'package.json'
       - 'bun.lock'
