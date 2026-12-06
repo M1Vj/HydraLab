@@ -8,6 +8,7 @@ on:
       - '.github/workflows/release-build-evidence.yml'
       - 'scripts/build_release.py'
       - 'pyproject.toml'
+      - 'README.md'
       - 'uv.lock'
       - 'package.json'
       - 'bun.lock'
