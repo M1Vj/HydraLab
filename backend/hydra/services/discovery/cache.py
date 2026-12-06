@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from hydra.database.session import get_db_url
-from hydra.services.discovery.base import DiscoveryResult, query_hash, result_from_dict
+from hydra.services.discovery.base import DiscoveryResult, _lookup_key, query_hash, result_from_dict
 
 
 @dataclass
@@ -60,12 +60,20 @@ class DiscoveryCache:
         result_entry = CacheEntry(results=[result], created_at=now)
         self._result_entries[result.id] = result_entry
         self._store_entry(result.id, provider, query_hash(query), result.id, [result], now)
-        for exact in filter(None, [result.doi, result.arxiv_id, result.openalex_id, result.s2_id, result.url]):
+        for exact in filter(None, [result.doi, result.arxiv_id, result.openalex_id, result.s2_id]):
             exact_key = f"{provider}:id:{exact}".lower()
             self._result_entries[exact_key] = result_entry
             self._store_entry(exact_key, provider, query_hash(query), str(exact), [result], now)
 
+        if alias := _url_result_alias(provider, result.url):
+            self._result_entries[alias] = result_entry
+            self._store_entry(alias, provider, query_hash(query), result.url, [result], now)
+
     def get_result(self, identifier: str) -> tuple[DiscoveryResult | None, int | None]:
+        provider, sep, value = identifier.partition(":id:")
+        url_request = value if sep and value.lower().startswith(("http://", "https://")) else None
+        if url_request:
+            return self._get_exact_url_result(provider, identifier, url_request)
         entry = self._result_entries.get(identifier) or self._result_entries.get(identifier.lower())
         if not entry:
             entry = self._load_result(identifier)
@@ -76,6 +84,36 @@ class DiscoveryCache:
         if age > self.ttl_seconds:
             return None, age
         return entry.results[0], age
+
+    def _get_exact_url_result(self, provider: str, legacy: str, url: str) -> tuple[DiscoveryResult | None, int | None]:
+        alias = _url_result_alias(provider, url)
+        if alias is None:
+            return None, None
+        now = time.time()
+        # Rollback may regenerate a legacy alias after the typed entry was
+        # cached. Consider both fresh, exact records without modifying SQLite.
+        legacy_key = legacy.lower()
+        persisted = self._load_url_keys(alias, legacy_key)
+        candidates = (
+            self._result_entries.get(alias),
+            persisted.get(alias),
+            self._result_entries.get(legacy_key),
+            persisted.get(legacy_key),
+        )
+        match = max(
+            (
+                entry for entry in candidates
+                if entry is not None
+                and entry.results
+                and now - entry.created_at <= self.ttl_seconds
+                and _url_result_alias(provider, entry.results[0].url) == alias
+            ),
+            key=lambda entry: entry.created_at,
+            default=None,
+        )
+        if match is None:
+            return None, None
+        return match.results[0], int(now - match.created_at)
 
     def clear(self) -> None:
         self._query_entries.clear()
@@ -159,6 +197,30 @@ class DiscoveryCache:
             return None
         created_at = datetime.fromisoformat(row[1]).timestamp()
         return CacheEntry(results=[result_from_dict(item) for item in json.loads(row[0])], created_at=created_at)
+
+    def _load_url_keys(self, alias: str, legacy: str) -> dict[str, CacheEntry]:
+        if not self.persist or not self.db_path.exists():
+            return {}
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            rows = conn.execute(
+                "select cache_key, payload_json, created_at, expires_at "
+                "from discovery_cache_entries where cache_key in (?, ?)",
+                (alias, legacy),
+            ).fetchall()
+        now = time.time()
+        return {
+            key: CacheEntry(
+                results=[result_from_dict(item) for item in json.loads(payload)],
+                created_at=datetime.fromisoformat(created).timestamp(),
+            )
+            for key, payload, created, expires in rows
+            if now <= datetime.fromisoformat(expires).timestamp()
+        }
+
+
+def _url_result_alias(provider: str, url: str | None) -> str | None:
+    key = _lookup_key(url, "url")
+    return f"{provider.lower()}:url-id-v2:{key[1]}" if key else None
 
 
 def _db_path_from_url(db_url: str) -> Path:
