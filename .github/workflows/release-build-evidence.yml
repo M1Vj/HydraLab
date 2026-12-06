@@ -7,6 +7,8 @@ on:
       - '.github/workflows/release.yml'
       - '.github/workflows/release-build-evidence.yml'
       - 'scripts/build_release.py'
+      - 'scripts/check_release_tag.py'
+      - 'scripts/test_check_release_tag.py'
       - 'pyproject.toml'
       - 'README.md'
       - 'uv.lock'
@@ -34,6 +36,9 @@ jobs:
         with:
           python-version: "3.11"
           enable-cache: false
+
+      - name: Verify release tag guard offline
+        run: uv run --no-project --python 3.11 -- python -m unittest discover -s scripts -p test_check_release_tag.py
 
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
