@@ -163,5 +163,21 @@ class DiscoveryConfidenceTests(unittest.TestCase):
                 self.assertEqual(after, before)
 
 
+    def test_url_alias_batch_failure_closes_connection_without_writes(self):
+        url = "https://example.test/PaperA"
+        source = result_from_dict({"confidence": 0.25, "provider": "fixture", "url": url})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cache.db"
+            cache = DiscoveryCache(db_path=path)
+            cache.set_result("fixture", "original", source)
+            before = path.read_bytes()
+            with tracked_connections("select cache_key") as connections:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "synthetic database failure"):
+                    cache.get_result(f"fixture:id:{url}")
+                self.assertEqual(len(connections), 1)
+                self.assertTrue(connections[0].closed)
+            self.assertEqual(path.read_bytes(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

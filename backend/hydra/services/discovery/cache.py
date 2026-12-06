@@ -93,7 +93,7 @@ class DiscoveryCache:
         # Rollback may regenerate a legacy alias after the typed entry was
         # cached. Consider both fresh, exact records without modifying SQLite.
         legacy_key = legacy.lower()
-        persisted = self._load_keys(alias, legacy_key)
+        persisted = self._load_url_keys(alias, legacy_key)
         candidates = (
             self._result_entries.get(alias),
             persisted.get(alias),
@@ -183,17 +183,29 @@ class DiscoveryCache:
         return self._load_key(identifier) or self._load_key(identifier.lower())
 
     def _load_key(self, cache_key: str) -> CacheEntry | None:
-        return self._load_keys(cache_key).get(cache_key)
+        if not self.persist or not self.db_path.exists():
+            return None
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                "select payload_json, created_at, expires_at from discovery_cache_entries where cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        expires_at = datetime.fromisoformat(row[2]).timestamp()
+        if time.time() > expires_at:
+            return None
+        created_at = datetime.fromisoformat(row[1]).timestamp()
+        return CacheEntry(results=[result_from_dict(item) for item in json.loads(row[0])], created_at=created_at)
 
-    def _load_keys(self, *cache_keys: str) -> dict[str, CacheEntry]:
+    def _load_url_keys(self, alias: str, legacy: str) -> dict[str, CacheEntry]:
         if not self.persist or not self.db_path.exists():
             return {}
-        slots = ", ".join("?" for _ in cache_keys)
         with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 "select cache_key, payload_json, created_at, expires_at "
-                f"from discovery_cache_entries where cache_key in ({slots})",
-                cache_keys,
+                "from discovery_cache_entries where cache_key in (?, ?)",
+                (alias, legacy),
             ).fetchall()
         now = time.time()
         return {
