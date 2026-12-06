@@ -74,6 +74,20 @@ class DiscoveryResult:
                 return f"{prefix}:{normalized}"
         return None
 
+    def refresh_identity(self) -> str | None:
+        # A specific arXiv version is more precise than the work's DOI.
+        for kind, value in (
+            ("arxiv", self.arxiv_id),
+            ("doi", self.doi),
+            ("openalex", self.openalex_id),
+            ("s2", self.s2_id),
+            (None, self.url),
+        ):
+            key = _lookup_key(value, kind)
+            if key and key[0] != "record":
+                return f"{key[0]}:{key[1]}"
+        return None
+
     def matches_identifier(self, identifier: str) -> bool:
         requested = _lookup_key(identifier)
         if requested is None:

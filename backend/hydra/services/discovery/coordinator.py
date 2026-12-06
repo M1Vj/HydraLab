@@ -93,9 +93,23 @@ class DiscoveryCoordinator:
         return asyncio.run(self.refresh(identifier, query))
 
     async def refresh(self, identifier: str, query: str) -> dict[str, Any]:
+        lookup = identifier
+        prefix, separator, value = identifier.partition(":")
+        record_id = value if separator and prefix.lower() == "record" else identifier
+        if record_id.startswith("disc_"):
+            identities = {
+                cached.refresh_identity()
+                for provider in self.providers
+                for cached in self.cache.get_refresh_candidates(provider.name, query)
+                if cached.id == record_id
+            }
+            if len(identities) != 1 or None in identities:
+                return {"result": None, "cache_age_seconds": None}
+            lookup = next(identity for identity in identities if identity is not None)
+
         for provider in self.providers:
-            result = await self.limiter.call(provider.name, lambda provider=provider: provider.fetch_by_id(identifier, self.config))
-            if result is not None:
+            result = await self.limiter.call(provider.name, lambda provider=provider: provider.fetch_by_id(lookup, self.config))
+            if result is not None and result.matches_identifier(lookup):
                 result = result.with_query(query)
                 self.cache.set_result(provider.name, query, result)
                 return {"result": result.to_dict(), "cache_age_seconds": 0}
