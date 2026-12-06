@@ -76,8 +76,9 @@ class DiscoveryResult:
 
     def refresh_identity(self) -> str | None:
         # A specific arXiv version is more precise than the work's DOI.
+        arxiv_id = (arxiv_lookup_id(self.url) if self.provider == "arxiv" else None) or self.arxiv_id
         for kind, value in (
-            ("arxiv", self.arxiv_id),
+            ("arxiv", arxiv_id),
             ("doi", self.doi),
             ("openalex", self.openalex_id),
             ("s2", self.s2_id),
@@ -176,6 +177,25 @@ _S2 = re.compile(r"[0-9A-Fa-f]{40}")
 _ID_TYPES = {"doi", "arxiv", "openalex", "s2", "url", "record"}
 
 
+def arxiv_lookup_id(value: str | None) -> str | None:
+    if not value:
+        return None
+    if value.lower().startswith(("https://", "http://")):
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return None
+        if (
+            parts.netloc.lower() not in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}
+            or parts.query or parts.fragment or not parts.path.startswith("/abs/")
+        ):
+            return None
+        value = parts.path.removeprefix("/abs/")
+    elif value[:6].lower() == "arxiv:":
+        value = value[6:]
+    return value if _ARXIV.fullmatch(value) else None
+
+
 def _lookup_key(value: str | None, kind: str | None = None) -> tuple[str, str] | None:
     """Strict lookup identity, separate from the more forgiving dedupe key."""
     if not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
@@ -205,6 +225,8 @@ def _lookup_key(value: str | None, kind: str | None = None) -> tuple[str, str] |
             if any(ord(c) < 32 or ord(c) == 127 for c in decoded):
                 return None
             return ("doi", decoded.translate(_DOI_ASCII_LOWER)) if _DOI.fullmatch(decoded) else None
+        if kind in (None, "arxiv") and (arxiv_id := arxiv_lookup_id(value)):
+            return "arxiv", arxiv_id
         if kind in (None, "openalex") and host == "openalex.org":
             source_id = parts.path[1:]
             if parts.query or parts.fragment or not _OPENALEX.fullmatch(source_id):
