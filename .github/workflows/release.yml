@@ -35,6 +35,11 @@ jobs:
           python-version: "3.11"
           enable-cache: false
 
+      - name: Check release tag against package version
+        env:
+          HYDRALAB_RELEASE_TAG: ${{ github.ref_name }}
+        run: uv run --no-project --python 3.11 -- python scripts/check_release_tag.py
+
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
