@@ -1,9 +1,13 @@
 """An identifier refresh must choose matching metadata, not a top search hit."""
 
 import asyncio
+from pathlib import Path
+import tempfile
 import unittest
 
 from hydra.services.discovery.base import SourceProviderConfig, result_from_dict
+from hydra.services.discovery.cache import DiscoveryCache
+from hydra.services.discovery.coordinator import DiscoveryCoordinator
 from hydra.services.discovery.providers.adapters import HttpJsonProvider
 
 
@@ -46,3 +50,49 @@ class DiscoveryIdMatchTests(unittest.TestCase):
         self.assertIs(lookup("https://openalex.org/W222", wrong, right), right)
         self.assertIs(lookup("s2:example-id", wrong, right), right)
         self.assertIs(lookup(right.id, wrong, right), right)
+
+    def test_lookups_never_match_across_namespaces(self):
+        s2 = result_from_dict({"s2_id": "W222"})
+        oa = result_from_dict({"openalex_id": "W222"})
+        for order in ((s2, oa), (oa, s2)):
+            self.assertIs(lookup("https://openalex.org/W222", *order), oa)
+            self.assertIs(lookup("openalex:W222", *order), oa)
+            self.assertIs(lookup("s2:W222", *order), s2)
+        self.assertIsNone(lookup("https://openalex.org/W222", s2))
+
+    def test_urls_and_opaque_ids_preserve_case(self):
+        low = result_from_dict({"url": "https://example.org/papera", "s2_id": "handle"})
+        high = result_from_dict({"url": "https://example.org/PaperA", "s2_id": "Handle"})
+        self.assertIs(lookup("HTTPS://EXAMPLE.ORG/PaperA", low, high), high)
+        self.assertIs(lookup("s2:Handle", low, high), high)
+        self.assertIsNone(lookup("https://example.org/PaperA", low))
+
+    def test_doi_only_folds_ascii_and_decodes_resolver_path_once(self):
+        low = result_from_dict({"doi": "10.5555/å#foo"})
+        high = result_from_dict({"doi": "10.5555/Å#FOO"})
+        self.assertIs(lookup("https://doi.org/10.5555/%C3%85%23foo", low, high), high)
+        self.assertIsNone(lookup("10.5555/Å#FOO", low))
+        self.assertIsNone(lookup("https://doi.org/10.5555/%C3%85%ZZfoo", high))
+        self.assertIsNone(lookup("https://doi.org/10.5555/%C3%85%2523foo", high))
+
+    def test_internal_arxiv_id_stays_unresolved_when_versions_collide(self):
+        v1 = result_from_dict({"arxiv_id": "2601.01234v1"})
+        v2 = result_from_dict({"arxiv_id": "2601.01234v2"})
+        self.assertEqual(v1.id, v2.id)
+        self.assertIsNone(lookup(v1.id, v1, v2))
+        self.assertIsNone(lookup(v1.id, v2, v1))
+        self.assertIs(lookup("arXiv:2601.01234v1", v2, v1), v1)
+
+    def test_ambiguous_result_does_not_update_refresh_cache(self):
+        v1 = result_from_dict({"title": "saved v1", "arxiv_id": "2601.01234v1", "provider": "synthetic"})
+        v2 = result_from_dict({"title": "unwanted v2", "arxiv_id": "2601.01234v2", "provider": "synthetic"})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cache.sqlite"
+            cache = DiscoveryCache(db_path=path)
+            cache.set_query("synthetic", "query", [v1])
+            coordinator = DiscoveryCoordinator(providers=[RankedProvider([v2, v1])], cache=cache)
+            response = asyncio.run(coordinator.refresh(v1.id, "query"))
+            self.assertIsNone(response["result"])
+            reopened = DiscoveryCache(db_path=path)
+            self.assertEqual(reopened.get_result(v1.id)[0].title, "saved v1")
+            self.assertEqual([r.title for r in reopened.get_query("synthetic", "query")[0]], ["saved v1"])
