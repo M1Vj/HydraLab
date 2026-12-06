@@ -116,3 +116,23 @@ class ExactUrlCacheTests(unittest.TestCase):
         self.assertEqual(row(), original)
         self.assertEqual(self.open().get_result(key("/PartA"))[0].title, "legacy")
         self.assertEqual(self.open().get_result(key("/parta"))[0].title, "typed")
+
+    def test_tie_prefers_typed_and_reads_both_aliases_with_one_connection(self):
+        path = "/PartA"
+        warm = self.open()
+        warm.set_result(PROVIDER, "typed", sample(path, "typed"))
+        # A roll-back can leave both alias formats for one URL.
+        legacy = sample(path, "legacy")
+        warm._store_entry(key(path).lower(), PROVIDER, "legacy", legacy.url, [legacy], NOW)
+        reopened = self.open()
+        for reader in (warm, reopened):
+            with self.subTest(reopened=reader is reopened):
+                with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    self.assertEqual(reader.get_result(key(path))[0].title, "typed")
+                    connect.assert_called_once_with(self.db)
+
+        # Both instances see the replacement from a different writer.
+        self.at(1)
+        warm._store_entry(key(path).lower(), PROVIDER, "legacy", legacy.url, [legacy], NOW + 1)
+        for reader in (warm, reopened):
+            self.assertEqual(reader.get_result(key(path))[0].title, "legacy")
