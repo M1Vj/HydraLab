@@ -1,0 +1,83 @@
+name: Exact retained release wheel replay (no publish)
+
+# One-time proof for HydraLab #23. Remove this workflow before integration:
+# the pinned artifact is intentionally short-lived.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/release-wheel-windows-replay.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  replay-retained-wheel:
+    if: github.repository == 'M1Vj/HydraLab' && github.event.pull_request.number == 23 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/release-transfer-digests'
+    name: Verify and install retained release wheel on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: '8322995d92fe4abdf9820b9346bc7a1f13634b31'
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: '3dff4455edd73567f9b23d9832e808b6e7f7966e'
+          persist-credentials: false
+          path: smoke-reference
+          sparse-checkout: scripts/smoke_installed_wheel.py
+          sparse-checkout-cone-mode: false
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: '3.11'
+
+      - name: Retrieve the specific hosted build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          repository: M1Vj/HydraLab
+          run-id: '47600386213'
+          artifact-ids: '15966881395'
+          path: retained-release
+
+      - name: Verify wheel identity before Windows smoke
+        shell: pwsh
+        run: |
+          $lock = git rev-parse 'HEAD:uv.lock'
+          if ($LASTEXITCODE -ne 0 -or $lock -cne 'e808a8d3210816d1cc6915ffd6156a34b880d224') { throw 'Unexpected dependency lock' }
+          $checker = git -C smoke-reference rev-parse 'HEAD:scripts/smoke_installed_wheel.py'
+          if ($LASTEXITCODE -ne 0 -or $checker -cne 'c279d2763cc61c03d7604a5b14ba3737f2261d1b') { throw 'Unexpected smoke checker' }
+          $wheels = @(Get-ChildItem -LiteralPath 'retained-release' -File -Filter '*.whl')
+          if ($wheels.Count -ne 1 -or $wheels[0].Name -cne 'hydralab-1.0.0-py3-none-any.whl') { throw 'Unexpected wheel name or count' }
+          $wheel = $wheels[0].FullName
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $wheel).Hash
+          if ($actual -ine '76ad43847a563f436cbef331751c2d47069c08e00c39a90238d2f7b725088032') { throw 'Release wheel SHA-256 mismatch' }
+          Write-Output "Retained release-builder wheel SHA-256 verified: $actual"
+          $scratch = Join-Path $env:RUNNER_TEMP "hydralab-wheel-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $req = Join-Path $scratch 'requirements.txt'
+            $venv = Join-Path $scratch 'venv'
+            $python = Join-Path $venv 'Scripts/python.exe'
+            $check = (Resolve-Path 'smoke-reference/scripts/smoke_installed_wheel.py').Path
+            uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file $req
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv venv --python 3.11 $venv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv pip sync --python $python --require-hashes $req
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv pip install --python $python --no-deps $wheel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv pip check --python $python
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $python -I $check $wheel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
