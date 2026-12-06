@@ -1,4 +1,4 @@
-"""Check that the installed HydraLab wheel serves its own bundled web UI."""
+"""Check that the installed HydraLab wheel starts its console command and serves its bundled web UI."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,9 @@ import multiprocessing
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from html.parser import HTMLParser
@@ -69,6 +71,22 @@ def verify_ui(port: int, expected: dict[str, bytes]) -> None:
         conn.close()
 
 
+def verify_console_help(root: Path) -> None:
+    scripts = Path(sysconfig.get_path("scripts"))
+    launcher = scripts / ("hydralab.exe" if os.name == "nt" else "hydralab")
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(("HYDRALAB_", "PYTHON"))
+    }
+    result = subprocess.run(
+        [str(launcher), "--help"], cwd=root, env=env,
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    if not all(flag in result.stdout for flag in ("--project-root", "--app-data-root")):
+        raise ValueError("Installed HydraLab CLI help is missing expected options")
+    print("Installed HydraLab console command returned expected help")
+
+
 def serve_installed(root: Path, project: Path, data: Path) -> None:
     os.chdir(root)
     for key in list(os.environ):
@@ -88,6 +106,7 @@ def smoke(wheel: Path) -> None:
     expected = expected_ui(wheel)
     with tempfile.TemporaryDirectory(prefix="hydralab-wheel-") as directory:
         root = Path(directory)
+        verify_console_help(root)
         project = root / "project"
         project.mkdir()
         data = root / "data"
