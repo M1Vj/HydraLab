@@ -51,7 +51,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $lock -cne 'e808a8d3210816d1cc6915ffd6156a34b880d224') { throw 'Unexpected dependency lock' }
           $checker = git -C smoke-reference rev-parse 'HEAD:scripts/smoke_installed_wheel.py'
           if ($LASTEXITCODE -ne 0 -or $checker -cne 'c279d2763cc61c03d7604a5b14ba3737f2261d1b') { throw 'Unexpected smoke checker' }
-          $wheels = @(Get-ChildItem -LiteralPath 'retained-release' -File -Filter '*.whl')
+          $wheels = @(Get-ChildItem -LiteralPath 'retained-release/release-build-evidence' -File -Filter '*.whl')
           if ($wheels.Count -ne 1 -or $wheels[0].Name -cne 'hydralab-1.0.0-py3-none-any.whl') { throw 'Unexpected wheel name or count' }
           $wheel = $wheels[0].FullName
           $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $wheel).Hash
