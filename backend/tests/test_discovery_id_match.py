@@ -98,29 +98,6 @@ class DiscoveryIdMatchTests(unittest.TestCase):
             self.assertEqual(reopened.get_result(v1.id)[0].title, "unwanted v2")
             self.assertEqual([r.title for r in reopened.get_query("synthetic", "query")[0]], ["saved v1", "unwanted v2"])
 
-    def test_saved_version_controls_refresh_regardless_of_provider_order(self):
-        v1 = result_from_dict({"title": "saved v1", "arxiv_id": "2601.01234v1", "doi": "10.5555/shared"})
-        v2 = result_from_dict({"title": "incoming v2", "arxiv_id": "2601.01234v2", "doi": "10.5555/shared"})
-        fresh_v1 = result_from_dict({"title": "fresh v1", "arxiv_id": "2601.01234v1", "doi": "10.5555/shared"})
-        for order in ((v2,), (v2, fresh_v1), (fresh_v1, v2)):
-            with self.subTest(order=[item.title for item in order]), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / "cache.sqlite"
-                providers = [RankedProvider([result]) for result in order]
-                for i, provider in enumerate(providers):
-                    provider.name = f"synthetic-{i}"
-                DiscoveryCache(db_path=path).set_query(providers[0].name, "query", [v1])
-                cache = DiscoveryCache(db_path=path)
-                coordinator = DiscoveryCoordinator(providers=providers, cache=cache)
-                response = asyncio.run(coordinator.refresh(v1.id, "query"))
-                reopened = DiscoveryCache(db_path=path)
-                if fresh_v1 in order:
-                    self.assertEqual(response["result"]["title"], "fresh v1")
-                    self.assertEqual(reopened.get_result(v1.id)[0].title, "fresh v1")
-                else:
-                    self.assertIsNone(response["result"])
-                    self.assertEqual(reopened.get_result(v1.id)[0].title, "saved v1")
-                self.assertEqual([r.title for r in reopened.get_query(providers[0].name, "query")[0]], ["saved v1"])
-
     def test_internal_refresh_without_query_identity_does_not_contact_provider(self):
         candidate = result_from_dict({"arxiv_id": "2601.01234v2"})
         provider = RankedProvider([candidate])
@@ -132,17 +109,3 @@ class DiscoveryIdMatchTests(unittest.TestCase):
                 response = asyncio.run(coordinator.refresh(f"record:{candidate.id}", "query"))
                 search.assert_not_awaited()
             self.assertIsNone(response["result"])
-
-    def test_expired_persisted_query_can_anchor_refresh_without_becoming_fresh(self):
-        original = result_from_dict({"arxiv_id": "2601.01234v1"})
-        provider = RankedProvider([original])
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "cache.sqlite"
-            with patch("hydra.services.discovery.cache.time.time", return_value=1000):
-                DiscoveryCache(db_path=path, ttl_seconds=10).set_query(provider.name, "query", [original])
-            cache = DiscoveryCache(db_path=path, ttl_seconds=10)
-            with patch("hydra.services.discovery.cache.time.time", return_value=1020):
-                self.assertIsNone(cache.get_query(provider.name, "query")[0])
-                result = asyncio.run(DiscoveryCoordinator(providers=[provider], cache=cache).refresh(original.id, "query"))
-                self.assertEqual(result["result"]["arxiv_id"], "2601.01234v1")
-                self.assertIsNone(cache.get_query(provider.name, "query")[0])

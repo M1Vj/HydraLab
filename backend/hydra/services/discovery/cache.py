@@ -43,12 +43,6 @@ class DiscoveryCache:
             return None, age
         return entry.results, age
 
-    def get_refresh_candidates(self, provider: str, query: str) -> list[DiscoveryResult]:
-        """Read retained identity evidence, not a fresh search hit."""
-        key = self.query_key(provider, query)
-        entry = self._query_entries.get(key) or self._load_key(key, allow_expired=True)
-        return entry.results if entry else []
-
     def set_query(self, provider: str, query: str, results: list[DiscoveryResult]) -> None:
         now = time.time()
         key = self.query_key(provider, query)
@@ -150,7 +144,7 @@ class DiscoveryCache:
     def _load_result(self, identifier: str) -> CacheEntry | None:
         return self._load_key(identifier) or self._load_key(identifier.lower())
 
-    def _load_key(self, cache_key: str, *, allow_expired: bool = False) -> CacheEntry | None:
+    def _load_key(self, cache_key: str) -> CacheEntry | None:
         if not self.persist or not self.db_path.exists():
             return None
         with closing(sqlite3.connect(self.db_path)) as conn:
@@ -161,7 +155,7 @@ class DiscoveryCache:
         if row is None:
             return None
         expires_at = datetime.fromisoformat(row[2]).timestamp()
-        if not allow_expired and time.time() > expires_at:
+        if time.time() > expires_at:
             return None
         created_at = datetime.fromisoformat(row[1]).timestamp()
         return CacheEntry(results=[result_from_dict(item) for item in json.loads(row[0])], created_at=created_at)

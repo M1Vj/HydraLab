@@ -367,7 +367,9 @@ def test_hl_disc_08_manual_refresh_refetches_stale_cached_source():
     coordinator = DiscoveryCoordinator(providers=[provider], cache=DiscoveryCache(ttl_seconds=0))
     first = coordinator.search_sync("attention")
 
-    refreshed = coordinator.refresh_sync(first["results"][0]["id"], "attention")
+    selected = first["results"][0]
+    assert coordinator.refresh_sync(selected["id"], "attention")["result"] is None
+    refreshed = coordinator.refresh_sync("doi:" + selected["doi"], "attention")
 
     assert refreshed["cache_age_seconds"] == 0
     assert provider.calls == 2
