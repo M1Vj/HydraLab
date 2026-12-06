@@ -5,7 +5,7 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from hydra.services.discovery.base import DiscoveryResult, SourceProviderConfig, now_iso, provider_headers
+from hydra.services.discovery.base import DiscoveryResult, SourceProviderConfig, arxiv_lookup_id, now_iso, provider_headers
 
 
 class HttpJsonProvider:
@@ -28,7 +28,8 @@ class HttpJsonProvider:
 
     async def fetch_by_id(self, identifier: str, config: SourceProviderConfig) -> DiscoveryResult | None:
         results = await self.search(identifier, config)
-        return results[0] if results else None
+        matches = [result for result in results if result.matches_identifier(identifier)]
+        return matches[0] if len(matches) == 1 else None
 
     def normalize(self, payload: dict[str, Any], status: int = 200) -> list[DiscoveryResult]:
         return []
@@ -119,7 +120,19 @@ class ArxivProvider(HttpJsonProvider):
     async def search(self, query: str, config: SourceProviderConfig) -> list[DiscoveryResult]:
         from hydra.research import _arxiv
 
-        raw = await _arxiv(query)
+        return self._results(await _arxiv(query), query)
+
+    async def fetch_by_id(self, identifier: str, config: SourceProviderConfig) -> DiscoveryResult | None:
+        from hydra.research import _arxiv
+
+        arxiv_id = arxiv_lookup_id(identifier)
+        if arxiv_id is None:
+            return await super().fetch_by_id(identifier, config)
+        results = self._results(await _arxiv(identifier, identifier=arxiv_id), identifier)
+        matches = [result for result in results if result.arxiv_id == arxiv_id]
+        return matches[0] if len(matches) == 1 else None
+
+    def _results(self, raw: list[dict[str, Any]], query: str) -> list[DiscoveryResult]:
         return [
             DiscoveryResult(
                 title=item["title"],
@@ -127,7 +140,7 @@ class ArxivProvider(HttpJsonProvider):
                 year=int(item["year"]) if item.get("year") else None,
                 venue="arXiv",
                 doi=None,
-                arxiv_id=str(item["id"]).removeprefix("arxiv_"),
+                arxiv_id=arxiv_lookup_id(item.get("url")),
                 openalex_id=None,
                 s2_id=None,
                 url=item.get("url"),

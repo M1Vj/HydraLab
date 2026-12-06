@@ -93,9 +93,16 @@ class DiscoveryCoordinator:
         return asyncio.run(self.refresh(identifier, query))
 
     async def refresh(self, identifier: str, query: str) -> dict[str, Any]:
+        """Refresh an exact source identifier captured with the selection."""
+        # Generated record IDs are for deduplication, not version identity.
+        prefix, separator, value = identifier.partition(":")
+        record_id = value if separator and prefix.lower() == "record" else identifier
+        if record_id.startswith("disc_"):
+            return {"result": None, "cache_age_seconds": None}
+
         for provider in self.providers:
             result = await self.limiter.call(provider.name, lambda provider=provider: provider.fetch_by_id(identifier, self.config))
-            if result is not None:
+            if result is not None and result.matches_identifier(identifier):
                 result = result.with_query(query)
                 self.cache.set_result(provider.name, query, result)
                 return {"result": result.to_dict(), "cache_age_seconds": 0}

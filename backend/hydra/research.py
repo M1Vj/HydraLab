@@ -77,8 +77,9 @@ async def _openalex(query: str) -> list[dict[str, Any]]:
     return results
 
 
-async def _arxiv(query: str) -> list[dict[str, Any]]:
-    url = f"https://export.arxiv.org/api/query?search_query=all:{quote_plus(query)}&start=0&max_results=3"
+async def _arxiv(query: str, *, identifier: str | None = None) -> list[dict[str, Any]]:
+    params = f"id_list={quote_plus(identifier)}" if identifier is not None else f"search_query=all:{quote_plus(query)}"
+    url = f"https://export.arxiv.org/api/query?{params}&start=0&max_results=3"
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             response = await client.get(url)

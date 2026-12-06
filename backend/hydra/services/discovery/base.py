@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 TRUST_LEVEL_UNTRUSTED = "untrusted-external"
 USER_AGENT = "HydraLab/0.1 (local-first research workbench; mailto:{email})"
@@ -74,6 +74,19 @@ class DiscoveryResult:
                 return f"{prefix}:{normalized}"
         return None
 
+    def matches_identifier(self, identifier: str) -> bool:
+        requested = _lookup_key(identifier)
+        if requested is None:
+            return False
+        return requested in (
+            ("record", self.id),
+            _lookup_key(self.doi, "doi"),
+            _lookup_key(self.arxiv_id, "arxiv"),
+            _lookup_key(self.openalex_id, "openalex"),
+            _lookup_key(self.s2_id, "s2"),
+            _lookup_key(self.url) if isinstance(self.url, str) and self.url.lower().startswith(("http://", "https://")) else None,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
@@ -139,6 +152,87 @@ def normalize_identifier(value: str | None, *, strip_arxiv_version: bool = False
         normalized = re.sub(r"v\d+$", "", normalized)
     normalized = normalized.strip().lower()
     return normalized or None
+
+
+_DOI_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_DOI = re.compile(r"10\.\d+/\S+")
+_ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[A-Za-z][A-Za-z.\-]*/\d{7})(?:v[1-9]\d*)?")
+_OPENALEX = re.compile(r"[Ww]\d+")
+_S2 = re.compile(r"[0-9A-Fa-f]{40}")
+_ID_TYPES = {"doi", "arxiv", "openalex", "s2", "url", "record"}
+
+
+def arxiv_lookup_id(value: str | None) -> str | None:
+    if not value:
+        return None
+    if value.lower().startswith(("https://", "http://")):
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return None
+        if (
+            parts.netloc.lower() not in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}
+            or parts.query or parts.fragment or not parts.path.startswith("/abs/")
+        ):
+            return None
+        value = parts.path.removeprefix("/abs/")
+    elif value[:6].lower() == "arxiv:":
+        value = value[6:]
+    return value if _ARXIV.fullmatch(value) else None
+
+
+def _lookup_key(value: str | None, kind: str | None = None) -> tuple[str, str] | None:
+    """Strict lookup identity, separate from the more forgiving dedupe key."""
+    if not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+
+    if kind is None:
+        prefix, sep, ident = value.partition(":")
+        if sep and prefix.lower() in _ID_TYPES:
+            return _lookup_key(ident, prefix.lower())
+
+    if value.lower().startswith(("http://", "https://")):
+        try:
+            parts = urlsplit(value)
+            if parts.hostname is None or parts.username is not None:
+                return None
+            _ = parts.port
+        except ValueError:
+            return None
+        host = parts.netloc.lower()
+        if kind in (None, "doi") and host in {"doi.org", "dx.doi.org"}:
+            if parts.query or parts.fragment or re.search(r"%(?![0-9a-fA-F]{2})", parts.path):
+                return None
+            try:
+                decoded = unquote(parts.path[1:], errors="strict")
+            except UnicodeDecodeError:
+                return None
+            if any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+                return None
+            return ("doi", decoded.translate(_DOI_ASCII_LOWER)) if _DOI.fullmatch(decoded) else None
+        if kind in (None, "arxiv") and (arxiv_id := arxiv_lookup_id(value)):
+            return "arxiv", arxiv_id
+        if kind in (None, "openalex") and host == "openalex.org":
+            source_id = parts.path[1:]
+            if parts.query or parts.fragment or not _OPENALEX.fullmatch(source_id):
+                return None
+            return "openalex", source_id
+        if kind not in (None, "url"):
+            return None
+        # Fold the host and scheme only; preserve the original path/query/fragment.
+        return "url", parts.scheme.lower() + "://" + host + value[len(parts.scheme) + 3 + len(parts.netloc):]
+
+    if kind == "doi" or (kind is None and _DOI.fullmatch(value)):
+        return ("doi", value.translate(_DOI_ASCII_LOWER)) if _DOI.fullmatch(value) else None
+    if kind == "arxiv" or (kind is None and _ARXIV.fullmatch(value)):
+        return ("arxiv", value) if _ARXIV.fullmatch(value) else None
+    if kind == "openalex" or (kind is None and _OPENALEX.fullmatch(value)):
+        return ("openalex", value) if _OPENALEX.fullmatch(value) else None
+    if kind == "s2" or (kind is None and _S2.fullmatch(value)):
+        return "s2", value
+    if kind in (None, "record"):
+        return "record", value
+    return None
 
 
 def query_hash(query: str) -> str:
