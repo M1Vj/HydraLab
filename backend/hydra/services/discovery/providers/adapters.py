@@ -28,7 +28,7 @@ class HttpJsonProvider:
 
     async def fetch_by_id(self, identifier: str, config: SourceProviderConfig) -> DiscoveryResult | None:
         results = await self.search(identifier, config)
-        return results[0] if results else None
+        return next((result for result in results if result.matches_identifier(identifier)), None)
 
     def normalize(self, payload: dict[str, Any], status: int = 200) -> list[DiscoveryResult]:
         return []

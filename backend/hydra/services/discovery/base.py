@@ -74,6 +74,27 @@ class DiscoveryResult:
                 return f"{prefix}:{normalized}"
         return None
 
+    def matches_identifier(self, identifier: str) -> bool:
+        """Return true only when a lookup matches identity metadata on this result."""
+        requested = normalize_identifier(identifier)
+        if requested is None:
+            return False
+        if requested == normalize_identifier(self.id):
+            return True
+        for kind, value in (
+            ("doi", self.doi),
+            ("arxiv", self.arxiv_id),
+            ("openalex", self.openalex_id),
+            ("s2", self.s2_id),
+            ("url", self.url),
+        ):
+            # Unlike deduplication, a versioned arXiv lookup cannot silently
+            # substitute a different version of the paper.
+            normalized = normalize_identifier(value)
+            if normalized is not None and requested in (normalized, f"{kind}:{normalized}"):
+                return True
+        return False
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
