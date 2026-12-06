@@ -1,0 +1,78 @@
+name: Windows wheel smoke
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-wheel-smoke.yml'
+      - 'scripts/build_release.py'
+      - 'scripts/smoke_installed_wheel.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'package.json'
+      - 'bun.lock'
+      - 'apps/web/**'
+      - 'apps/chrome-extension/**'
+      - 'backend/hydra/**'
+
+permissions:
+  contents: read
+
+jobs:
+  installed-wheel:
+    name: Build, install, and serve the bundled wheel
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: '3.11'
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.3.11'
+
+      - name: Build the same wheel as the release workflow
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath 'dist') { throw 'Expected no pre-existing dist directory' }
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --no-project --python 3.11 python scripts/build_release.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- bun.lock uv.lock
+
+      - name: Install into a disposable environment and compare served bytes
+        shell: pwsh
+        run: |
+          $wheels = @(Get-ChildItem -LiteralPath 'dist' -File -Filter 'hydralab-*.whl')
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one built HydraLab wheel' }
+          $wheel = $wheels[0].FullName
+          Get-FileHash -Algorithm SHA256 -LiteralPath $wheel
+          $scratch = Join-Path $env:RUNNER_TEMP "hydralab-wheel-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $req = Join-Path $scratch 'requirements.txt'
+            $venv = Join-Path $scratch 'venv'
+            $python = Join-Path $venv 'Scripts/python.exe'
+            $check = (Resolve-Path 'scripts/smoke_installed_wheel.py').Path
+            uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file $req
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv venv --python 3.11 $venv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv pip sync --python $python --require-hashes $req
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv pip install --python $python --no-deps $wheel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            uv pip check --python $python
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $python -I $check $wheel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
