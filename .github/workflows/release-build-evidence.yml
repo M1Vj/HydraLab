@@ -1,0 +1,89 @@
+name: Release build evidence (no publish)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/release-build-evidence.yml'
+      - 'scripts/build_release.py'
+      - 'pyproject.toml'
+      - 'README.md'
+      - 'uv.lock'
+      - 'package.json'
+      - 'bun.lock'
+      - 'apps/**'
+      - 'backend/hydra/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-evidence:
+    name: Retain release-builder packages for inspection
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          no-cache: true
+
+      - name: Build distributables (web UI bundled)
+        run: uv run python scripts/build_release.py
+
+      - name: Verify dependency lockfiles were not rewritten
+        run: git diff --exit-code -- bun.lock uv.lock
+
+      - name: Record built package digests
+        id: package-hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          sdists=(dist/*.tar.gz)
+          wheels=(dist/*.whl)
+          [[ "${#files[@]}" == 2 && "${#sdists[@]}" == 1 && "${#wheels[@]}" == 1 ]]
+          sdist="${sdists[0]}"
+          wheel="${wheels[0]}"
+          sdist_name="${sdist##*/}"
+          wheel_name="${wheel##*/}"
+          [[ "$sdist_name" =~ ^hydralab-[A-Za-z0-9.+_-]+\.tar\.gz$ ]]
+          [[ "$wheel_name" =~ ^hydralab-[A-Za-z0-9.+_-]+\.whl$ ]]
+          [[ -f "$sdist" && ! -L "$sdist" && -f "$wheel" && ! -L "$wheel" ]]
+          sdist_sha=$(sha256sum -- "$sdist")
+          wheel_sha=$(sha256sum -- "$wheel")
+          printf 'sdist-name=%s\nwheel-name=%s\nsdist-sha=%s\nwheel-sha=%s\n' "$sdist_name" "$wheel_name" "${sdist_sha%% *}" "${wheel_sha%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Save package checksum manifest
+        shell: bash
+        env:
+          SDIST_NAME: ${{ steps.package-hashes.outputs.sdist-name }}
+          WHEEL_NAME: ${{ steps.package-hashes.outputs.wheel-name }}
+          SDIST_SHA: ${{ steps.package-hashes.outputs.sdist-sha }}
+          WHEEL_SHA: ${{ steps.package-hashes.outputs.wheel-sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          printf '%s  %s\n' "$SDIST_SHA" "$SDIST_NAME" "$WHEEL_SHA" "$WHEEL_NAME" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Retain built packages without publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-build-evidence
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
