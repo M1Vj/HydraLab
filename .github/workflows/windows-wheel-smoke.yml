@@ -45,9 +45,7 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path -LiteralPath 'dist') { throw 'Expected no pre-existing dist directory' }
-          bun install --frozen-lockfile
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --no-project --python 3.11 python scripts/build_release.py
+          uv run --no-project --python 3.11 python scripts/build_release.py --frozen-js-install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --exit-code -- bun.lock uv.lock
 
