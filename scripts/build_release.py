@@ -13,6 +13,7 @@ Output: dist/hydralab-<version>.tar.gz and .whl (frontend bundled)
 """
 from __future__ import annotations
 
+import argparse
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,18 @@ def run(cmd: list[str]) -> None:
 
 
 def main() -> int:
-    run(["bun", "install"])
+    parser = argparse.ArgumentParser(description="Build HydraLab with the bundled web UI.")
+    parser.add_argument(
+        "--frozen-js-install",
+        action="store_true",
+        help="Require Bun to install dependencies from the existing lockfile.",
+    )
+    args = parser.parse_args()
+
+    install_command = ["bun", "install"]
+    if args.frozen_js_install:
+        install_command.append("--frozen-lockfile")
+    run(install_command)
     run(["bun", "run", "build"])
     if not WEB_DIST.is_dir():
         print(f"error: frontend build not found at {WEB_DIST}", file=sys.stderr)

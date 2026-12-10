@@ -33,10 +33,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
 
       - name: Run backend tests
-        run: uv run --project backend pytest backend/tests -q
+        run: uv run --no-sync pytest backend/tests -q -n 4 --dist worksteal --durations=20
 
   frontend:
     name: Frontend (typecheck, test, build) · ${{ matrix.os }}
