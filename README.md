@@ -89,6 +89,8 @@ hydralab --project-root /path/to/your/research-project
 
 Plain `pip install hydralab` works too if you'd rather manage the environment yourself. On Windows, `py -m pipx install hydralab` then `hydralab --project-root C:\path\to\your\research-project`.
 
+**Windows verification:** The [published HydraLab 1.0.0 wheel](https://pypi.org/project/hydralab/1.0.0/#files) passed [an install and smoke test](https://github.com/M1Vj/HydraLab/pull/36) on Windows Server 2025 with Python 3.11.9 and the original release lockfile. The installed command started and served the bundled index and six matching assets. This verifies that setup, not every Windows and Python combination.
+
 ### Homebrew — macOS and Linux
 
 ```bash
