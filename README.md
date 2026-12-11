@@ -89,6 +89,8 @@ hydralab --project-root /path/to/your/research-project
 
 Plain `pip install hydralab` works too if you'd rather manage the environment yourself. On Windows, `py -m pipx install hydralab` then `hydralab --project-root C:\path\to\your\research-project`.
 
+**Windows verification:** The [published HydraLab 1.0.0 wheel](https://pypi.org/project/hydralab/1.0.0/#files) passed [an install and smoke test](https://github.com/M1Vj/HydraLab/actions/runs/48858814199/job/150243832588) on Windows Server 2025 with Python 3.11.9 and the original release lockfile. `hydralab --help` showed the expected options. Separately, the installed server returned the bundled index and six matching assets. This test used the release lockfile, not `pipx`’s default dependency resolution. The [test receipt](https://github.com/M1Vj/HydraLab/pull/36) records the result if the job logs expire.
+
 ### Homebrew — macOS and Linux
 
 ```bash
