@@ -20,6 +20,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Retrieve the attested release dependency lock
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5adf24c5be6547353ee6abd8abb49e3c894654e2
+          path: .release-deps
+          persist-credentials: false
+          sparse-checkout: |
+            /pyproject.toml
+            /uv.lock
+          sparse-checkout-cone-mode: false
+
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: '3.11'
@@ -42,7 +53,8 @@ jobs:
             $venv = Join-Path $scratch 'venv'
             $python = Join-Path $venv 'Scripts/python.exe'
             $check = (Resolve-Path 'scripts/smoke_installed_wheel.py').Path
-            uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file $req
+            $releasePath = Join-Path $env:GITHUB_WORKSPACE '.release-deps'
+            uv export --project $releasePath --locked --no-dev --no-emit-project --format requirements-txt --output-file $req
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             uv venv --python 3.11 $venv
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
