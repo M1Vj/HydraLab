@@ -8,6 +8,12 @@ from hydra import app as hydra_app
 
 def test_api_disables_native_telemetry_even_with_ambient_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    monkeypatch.setenv("HYDRALAB_APP_DATA_ROOT", str(tmp_path / "app-data"))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("HYDRALAB_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("HYDRALAB_RUNTIME_MANAGED", raising=False)
+    monkeypatch.setenv("HYDRALAB_SECRET_STORE", "memory")
     monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
     captured = []
 
