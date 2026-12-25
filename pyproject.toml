@@ -24,7 +24,7 @@ dependencies = [
   "alembic>=1.18.4",
   "bibtexparser==1.4.4",
   "citeproc-py>=0.9.3",
-  "fastapi>=0.115.0,<1",
+  "fastapi>=0.163.2,<1",
   "greenlet>=3.5.1",
   "httpx>=0.27.0,<1",
   "keyring>=25.7.0",
@@ -35,6 +35,7 @@ dependencies = [
   "rispy>=0.10.0",
   "ruamel-yaml>=0.19.1",
   "sqlmodel>=0.0.38",
+  "starlette>=1.11.2,<2",
   "tomli-w>=1.2.0",
   # uvicorn[standard] pulls uvloop, which has no Windows wheel (its environment
   # marker excludes win32); uvicorn falls back to the stdlib asyncio loop there.
