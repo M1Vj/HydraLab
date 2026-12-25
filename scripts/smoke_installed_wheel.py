@@ -115,8 +115,10 @@ def verify_health(port: int) -> None:
         for path, body in expected.items():
             conn.request("GET", path)
             response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(f"Installed wheel health response did not match: {path}")
             data = response.read(4097)
-            if response.status != 200 or len(data) > 4096 or json.loads(data) != body:
+            if len(data) > 4096 or json.loads(data) != body:
                 raise ValueError(f"Installed wheel health response did not match: {path}")
     finally:
         conn.close()

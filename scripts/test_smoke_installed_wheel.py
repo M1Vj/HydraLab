@@ -52,6 +52,17 @@ class SmokeHealthTests(unittest.TestCase):
             self.assertEqual([c.args for c in conn.request.call_args_list], [('GET','/healthz'),('GET','/api/health'),('GET','/readyz')])
             conn.close.assert_called_once()
 
+    def test_rejects_error_status_before_reading_a_stalled_body(self):
+        with patch.object(smoke.http.client, 'HTTPConnection') as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 503
+            response.read.side_effect = TimeoutError("stalled body")
+            with self.assertRaisesRegex(ValueError, 'health response did not match'):
+                smoke.verify_health(8765)
+            response.read.assert_not_called()
+            conn.close.assert_called_once()
+
     def test_non_success_and_wrong_body_fail_closed(self):
         for status, body in ((503, b'{"status":"ok","host":"127.0.0.1"}'), (302, b''), (200, b'{"status":"ok","host":"other"}'), (200, b'x'*4097)):
             with self.subTest(status=status, length=len(body)), patch.object(smoke.http.client, 'HTTPConnection') as connect:
