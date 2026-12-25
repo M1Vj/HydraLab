@@ -102,7 +102,7 @@ The first Homebrew install compiles a few native dependencies, so it can take a 
 
 ### From source (for development)
 
-**Prerequisites:** macOS, Linux, or Windows — Python 3.11+ with [`uv`](https://docs.astral.sh/uv/), and [Bun](https://bun.sh) 1.x. *(Optional: a Rust toolchain for the Tauri desktop shell.)*
+**Prerequisites:** macOS, Linux, or Windows — Python 3.11+ with [`uv`](https://docs.astral.sh/uv/), and [Bun](https://bun.sh) 1.4.4 (matching `packageManager`). *(Optional: a Rust toolchain for the Tauri desktop shell.)*
 
 ```bash
 git clone https://github.com/M1Vj/HydraLab.git

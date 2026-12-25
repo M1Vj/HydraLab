@@ -33,7 +33,7 @@
     "react-dom": "^19.2.1",
     "tailwind-merge": "^3.6.0",
     "tailwindcss": "^4",
-    "vite": "^7.2.7",
+    "vite": "7.3.8",
     "y-codemirror.next": "^0.3.5",
     "yjs": "^13.6.31",
     "zustand": "^5"
