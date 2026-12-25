@@ -3,8 +3,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry import _logs, metrics, trace
 
-from hydra import app as hydra_app
-
 
 def test_api_disables_native_telemetry_even_with_ambient_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
@@ -15,6 +13,10 @@ def test_api_disables_native_telemetry_even_with_ambient_configuration(tmp_path,
     monkeypatch.delenv("HYDRALAB_RUNTIME_MANAGED", raising=False)
     monkeypatch.setenv("HYDRALAB_SECRET_STORE", "memory")
     monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
+    # Importing hydra.app constructs the module-level application and writes
+    # its runtime descriptor. The first import must use the test roots too.
+    from hydra import app as hydra_app
+
     captured = []
 
     def create_framework(**kwargs):
