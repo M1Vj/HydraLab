@@ -349,6 +349,8 @@ def _write_artifact(project_root: Path, artifact: ArtifactPayload) -> Path:
 
 
 def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        raise IngestionError("ingestion source is not a regular file")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):

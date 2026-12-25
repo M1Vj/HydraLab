@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,11 @@ def test_background_ingest_enqueues_then_worker_completes(tmp_path, monkeypatch)
     done = client.get("/api/ingestion/jobs").json()["jobs"]
     assert any(job["id"] == job_id and job["status"] == "done" for job in done)
 
+    late_cancel = client.post(f"/api/ingestion/jobs/{job_id}/cancel")
+    assert late_cancel.status_code == 200
+    assert late_cancel.json()["job"]["status"] == "done"
+    assert late_cancel.json()["job"]["failure_reason"] == ""
+
     # The queued conversion actually indexed the source: retrieval now finds it.
     retrieved = client.get("/api/sources/retrieve", params={"query": "retrieval augmented generation"}).json()
     assert any(hit["source_id"] == source_id for hit in retrieved["hits"])
@@ -79,6 +85,7 @@ def test_ingestion_job_lifecycle_endpoints(tmp_path, monkeypatch):
     assert retried["retry_count"] == 1
 
     assert client.post("/api/ingestion/jobs/does-not-exist/pause").status_code == 404
+    assert client.post("/api/ingestion/jobs/does-not-exist/cancel").status_code == 404
 
 
 def test_resume_after_restart_requeues_interrupted_jobs(tmp_path, monkeypatch):
@@ -109,7 +116,11 @@ def test_resume_after_restart_requeues_interrupted_jobs(tmp_path, monkeypatch):
     jobs = client.get("/api/ingestion/jobs").json()["jobs"]
     assert next(job for job in jobs if job["id"] == job_id)["status"] == "queued"
 
-def test_unreadable_queue_head_does_not_block_following_job(tmp_path, monkeypatch):
+
+@pytest.mark.parametrize("kind", ["directory", "fifo"])
+def test_unreadable_queue_head_does_not_block_following_job(tmp_path, monkeypatch, kind):
+    if kind == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX named pipes unavailable")
     monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
     client = TestClient(create_app())
 
@@ -135,9 +146,22 @@ def test_unreadable_queue_head_does_not_block_following_job(tmp_path, monkeypatc
     original = Path(jobs()[first]["source_path"])
     assert original.read_bytes() == first_body
     original.unlink()
-    original.mkdir()
+    if kind == "fifo":
+        os.mkfifo(original)
+    else:
+        original.mkdir()
 
-    failed = _drain_one()
+    # Fail safely on regression instead of blocking the test process in open().
+    open_path = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        if path == original:
+            pytest.fail("attempted to open a nonregular source")
+        return open_path(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", guard_open)
+        failed = _drain_one()
     assert failed["job_id"] == first
     assert failed["state"] == "failed"
     assert jobs()[first]["status"] == "failed"
@@ -151,7 +175,10 @@ def test_unreadable_queue_head_does_not_block_following_job(tmp_path, monkeypatc
     assert completed["state"] == "done"
     assert jobs()[second]["status"] == "done"
 
-    original.rmdir()
+    if kind == "fifo":
+        original.unlink()
+    else:
+        original.rmdir()
     original.write_bytes(first_body)
     response = client.post(f"/api/ingestion/jobs/{first}/retry")
     assert response.status_code == 200

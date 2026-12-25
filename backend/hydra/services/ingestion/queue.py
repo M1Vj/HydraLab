@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sqlalchemy import update
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -40,7 +41,19 @@ class IngestionQueue:
         return job
 
     async def cancel(self, job_id: str) -> IngestionJob:
-        return await self._update(job_id, status="failed", failure_reason="cancelled")
+        # Compete with publication in the database. If the worker already
+        # committed, report its terminal state and leave its artifacts intact.
+        await self.session.exec(
+            update(IngestionJob)
+            .where(IngestionJob.id == job_id, IngestionJob.status.in_(("queued", "running", "paused")))
+            .values(status="failed", failure_reason="cancelled", updated_at=_now())
+            .execution_options(synchronize_session=False)
+        )
+        await self.session.commit()
+        job = await self.session.get(IngestionJob, job_id, populate_existing=True)
+        if job is None:
+            raise KeyError(f"ingestion job not found: {job_id}")
+        return job
 
     async def set_priority(self, job_id: str, priority: int) -> IngestionJob:
         job = await self._get(job_id)
