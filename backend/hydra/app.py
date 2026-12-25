@@ -2724,7 +2724,10 @@ def create_app() -> FastAPI:
         )
         note_body = f"Summary: {summary}\n\nIngestion state: {ingestion['state']}\nArtifacts: {len(ingestion.get('artifacts', []))}"
         note = await repo.add_note(f"Notes & Summary for {source['title']}", note_body, source["id"])
-        await repo.add_event("source.ingested", f"Ingested {source['title']}")
+        if ingestion["state"] == "done":
+            await repo.add_event("source.ingested", f"Ingested {source['title']}")
+        else:
+            await repo.add_event("source.ingest.incomplete", f"Ingestion did not complete for {source['title']} ({ingestion['state']})")
         return {"source": source, "note": note, "ingestion": ingestion}
 
     def _ingestion_job_dict(job: IngestionJob) -> dict[str, object]:

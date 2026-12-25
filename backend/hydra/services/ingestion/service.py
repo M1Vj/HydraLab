@@ -5,6 +5,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sqlalchemy import update
+
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from hydra.database.models import (
@@ -92,27 +94,54 @@ class IngestionService:
         declared_mime: str = "",
         job: IngestionJob | None = None,
     ) -> dict[str, object]:
-        project_root = project_root.resolve()
-        source_path = source_path.resolve()
-        source = IngestionSource(
-            source_id=source_id,
-            title=title,
-            path=source_path,
-            project_root=project_root,
-            declared_mime=declared_mime,
-        )
-        job = job or IngestionJob(source_id=source_id, source_path=str(source_path), status="queued")
-        original_hash = _sha256_file(source_path) if source_path.exists() else ""
-        job.original_content_hash = original_hash
-        job.status = "running"
-        job.progress = 5
-        job.started_at = _now()
-        session.add(job)
-        await session.commit()
-        await session.refresh(job)
+        new_job = job is None
+        attempted_start = _now()
+        if new_job:
+            job = IngestionJob(
+                source_id=source_id, source_path=str(source_path), status="running",
+                progress=5, original_content_hash="", started_at=attempted_start,
+            )
+            job_id, retry_count = job.id, job.retry_count
+            session.add(job)
+            await session.commit()
+        else:
+            assert job is not None
+            job_id, retry_count = job.id, job.retry_count
+            await session.rollback()  # worker session only selected the queued job/source
+            if not await self._update_attempt(
+                session, job_id, retry_count, "queued",
+                values={"status": "running", "progress": 5, "original_content_hash": "", "started_at": attempted_start},
+            ):
+                return await self._stopped_result(session, job_id)
+            await session.commit()
+
+        # Read the persisted attempt token, not an unrefreshed ORM snapshot.
+        current = await session.get(IngestionJob, job_id, populate_existing=True)
+        if (
+            current is None or current.status != "running" or current.retry_count != retry_count
+            or current.started_at is None or _utc(current.started_at) != _utc(attempted_start)
+        ):
+            return await self._stopped_result(session, job_id)
+        started_at = current.started_at
+        await session.rollback()  # discard the read transaction; keep scalar token
 
         written_paths: list[Path] = []
         try:
+            project_root = project_root.resolve()
+            source_path = source_path.resolve()
+            source = IngestionSource(
+                source_id=source_id, title=title, path=source_path,
+                project_root=project_root, declared_mime=declared_mime,
+            )
+            original_hash = _sha256_file(source_path) if source_path.exists() else ""
+            hash_values = {"original_content_hash": original_hash}
+            if new_job:
+                hash_values["source_path"] = str(source_path)
+            if not await self._update_attempt(
+                session, job_id, retry_count, "running", started_at=started_at, values=hash_values,
+            ):
+                return await self._stopped_result(session, job_id)
+            await session.commit()
             validate_source_file(source_path, declared_mime=declared_mime, limits=self.limits)
             artifact_set = self._convert(source)
             if _sha256_file(source_path) != original_hash:
@@ -121,41 +150,30 @@ class IngestionService:
             reference_result = self.reference_adapter.resolve(source)
             notes.extend(reference_result.notes)
             artifact_set = _append_reference_artifact(artifact_set, source, reference_result.engine, reference_result.metadata, reference_result.notes)
-            artifact_rows = await self._persist_artifacts(session, source, job, artifact_set, written_paths)
-            job.status = "done"
-            job.progress = 100
-            job.failure_reason = ""
-            job.notes_json = json.dumps(notes, sort_keys=True)
-            job.completed_at = _now()
-            job.updated_at = _now()
-            session.add(job)
-            await session.commit()
-            for row in artifact_rows:
-                await session.refresh(row)
-            await session.refresh(job)
-            return {
-                "state": job.status,
-                "job_id": job.id,
-                "engine": artifact_set.engine,
-                "artifacts": [row.model_dump() for row in artifact_rows],
-                "notes": notes,
+
+            # SQLite conditional DML takes the writer lock before artifact writes.
+            # Done remains invisible until the same transaction commits its rows.
+            finished = _now()
+            if not await self._update_attempt(
+                session, job_id, retry_count, "running", started_at=started_at,
+                values={"status": "done", "progress": 100, "failure_reason": "", "notes_json": json.dumps(notes, sort_keys=True), "completed_at": finished, "updated_at": finished},
+            ):
+                return await self._stopped_result(session, job_id)
+            artifact_rows = await self._persist_artifacts(session, source, job_id, artifact_set, written_paths)
+            result = {
+                "state": "done", "job_id": job_id, "engine": artifact_set.engine,
+                "artifacts": [row.model_dump() for row in artifact_rows], "notes": notes,
             }
+            await session.commit()
+            return result
         except MissingModelError as exc:
-            await self._rollback_artifacts(session, written_paths)
-            await self._fail_job(session, job, "failed", str(exc))
-            return {"state": CONNECT_ONCE_STATE, "job_id": job.id, "artifacts": [], "notes": [str(exc)]}
+            return await self._finish_failure(session, job_id, retry_count, started_at, written_paths, "failed", str(exc), connect_once=True)
         except QuarantineError as exc:
-            await self._rollback_artifacts(session, written_paths)
-            await self._fail_job(session, job, "quarantined", str(exc))
-            return {"state": "quarantined", "job_id": job.id, "artifacts": [], "reason": str(exc)}
+            return await self._finish_failure(session, job_id, retry_count, started_at, written_paths, "quarantined", str(exc))
         except IngestionError as exc:
-            await self._rollback_artifacts(session, written_paths)
-            await self._fail_job(session, job, "failed", str(exc))
-            return {"state": "failed", "job_id": job.id, "artifacts": [], "reason": str(exc)}
+            return await self._finish_failure(session, job_id, retry_count, started_at, written_paths, "failed", str(exc))
         except Exception as exc:
-            await self._rollback_artifacts(session, written_paths)
-            await self._fail_job(session, job, "failed", str(exc) or exc.__class__.__name__)
-            return {"state": "failed", "job_id": job.id, "artifacts": [], "reason": str(exc) or exc.__class__.__name__}
+            return await self._finish_failure(session, job_id, retry_count, started_at, written_paths, "failed", str(exc) or exc.__class__.__name__)
 
     def _convert(self, source: IngestionSource) -> ArtifactSet:
         try:
@@ -170,7 +188,7 @@ class IngestionService:
         self,
         session: AsyncSession,
         source: IngestionSource,
-        job: IngestionJob,
+        job_id: str,
         artifact_set: ArtifactSet,
         written_paths: list[Path],
     ) -> list[IngestionArtifact]:
@@ -181,7 +199,7 @@ class IngestionService:
             written_paths.append(path)
             row = IngestionArtifact(
                 source_id=source.source_id,
-                job_id=job.id,
+                job_id=job_id,
                 engine=artifact.engine,
                 kind=artifact.kind,
                 path=str(path.relative_to(source.project_root)),
@@ -218,7 +236,7 @@ class IngestionService:
                 session.add(
                     ConversionWarning(
                         source_id=source.source_id,
-                        job_id=job.id,
+                        job_id=job_id,
                         artifact_id=row.id,
                         code=_warning_code(warning),
                         message=warning,
@@ -253,14 +271,48 @@ class IngestionService:
             except OSError:
                 pass
 
-    async def _fail_job(self, session: AsyncSession, job: IngestionJob, status: str, reason: str) -> None:
-        job.status = status
-        job.failure_reason = reason
-        job.progress = 0
-        job.completed_at = _now()
-        job.updated_at = _now()
-        session.add(job)
+    async def _update_attempt(
+        self, session: AsyncSession, job_id: str, retry_count: int, expected_status: str,
+        *, values: dict[str, object], started_at: datetime | None = None,
+    ) -> bool:
+        stmt = update(IngestionJob).where(
+            IngestionJob.id == job_id, IngestionJob.status == expected_status,
+            IngestionJob.retry_count == retry_count,
+        )
+        if expected_status == "running":
+            if started_at is None:
+                raise RuntimeError("missing ingestion attempt token")
+            stmt = stmt.where(IngestionJob.started_at == started_at)
+        # No unconditional ORM status write or autoflush before the fence.
+        result = await session.exec(stmt.values(**values).execution_options(synchronize_session=False, autoflush=False))
+        return getattr(result, "rowcount", -1) == 1
+
+    async def _stopped_result(self, session: AsyncSession, job_id: str) -> dict[str, object]:
+        await session.rollback()
+        current = await session.get(IngestionJob, job_id, populate_existing=True)
+        stored_status = current.status if current is not None else None
+        reason = current.failure_reason if current is not None and current.status == "failed" and current.failure_reason else "ingestion attempt no longer current"
+        # A different attempt's done state is not success for this invocation.
+        result = {"state": "failed", "job_id": job_id, "artifacts": [], "reason": reason, "stored_status": stored_status}
+        await session.rollback()
+        return result
+
+    async def _finish_failure(
+        self, session: AsyncSession, job_id: str, retry_count: int, started_at: datetime,
+        written_paths: list[Path], status: str, reason: str, *, connect_once: bool = False,
+    ) -> dict[str, object]:
+        await self._rollback_artifacts(session, written_paths)
+        finished = _now()
+        if not await self._update_attempt(
+            session, job_id, retry_count, "running", started_at=started_at,
+            values={"status": status, "failure_reason": reason, "progress": 0, "completed_at": finished, "updated_at": finished},
+        ):
+            return await self._stopped_result(session, job_id)
         await session.commit()
+        if connect_once:
+            return {"state": CONNECT_ONCE_STATE, "job_id": job_id, "artifacts": [], "notes": [reason]}
+        return {"state": status, "job_id": job_id, "artifacts": [], "reason": reason}
+
 
 
 def _append_reference_artifact(
@@ -297,6 +349,8 @@ def _write_artifact(project_root: Path, artifact: ArtifactPayload) -> Path:
 
 
 def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        raise IngestionError("ingestion source is not a regular file")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -306,6 +360,10 @@ def _sha256_file(path: Path) -> str:
 
 def _warning_code(warning: str) -> str:
     return warning.split(":", 1)[0].strip().lower().replace(" ", "-")[:80] or "warning"
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 def _now() -> datetime:
