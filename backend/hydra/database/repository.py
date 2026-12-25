@@ -2084,7 +2084,11 @@ class Repository:
         authors = []
         for person in item.get("author") or []:
             if isinstance(person, dict):
-                authors.append(", ".join(part for part in (person.get("family"), person.get("given")) if part))
+                literal = person.get("literal")
+                if isinstance(literal, str) and literal.strip():
+                    authors.append(literal.strip())
+                else:
+                    authors.append(", ".join(part for part in (person.get("family"), person.get("given")) if part))
             else:
                 authors.append(str(person))
         identifiers = {}
