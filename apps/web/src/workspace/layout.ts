@@ -46,8 +46,12 @@ export function layoutForProject(state: PersistedWorkspaceState, projectKey: str
   return state.projects[projectKey] ?? defaultLayoutState();
 }
 
+function ownLayout(layouts: WorkspaceLayoutState["layouts"], name: string): IJsonModel | undefined {
+  return Object.hasOwn(layouts, name) ? layouts[name] : undefined;
+}
+
 export function activeJsonLayout(state: WorkspaceLayoutState): IJsonModel {
-  return state.layouts[state.activeLayout] ?? state.layouts.Default ?? defaultWorkbenchLayout();
+  return ownLayout(state.layouts, state.activeLayout) ?? ownLayout(state.layouts, "Default") ?? defaultWorkbenchLayout();
 }
 
 export function saveLayoutForProject(
@@ -101,7 +105,7 @@ export function removeActiveTabFromLayout(layout: IJsonModel): IJsonModel {
 }
 
 export function switchLayout(state: WorkspaceLayoutState, name: string): WorkspaceLayoutState {
-  return state.layouts[name] ? { ...state, activeLayout: name } : state;
+  return ownLayout(state.layouts, name) ? { ...state, activeLayout: name } : state;
 }
 
 export function resetLayout(state: WorkspaceLayoutState): WorkspaceLayoutState {
