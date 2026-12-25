@@ -46,6 +46,11 @@ This register is the operational home of the spec Section 37 dependency licensin
 | PDF.js | Apache-2.0 | none | bundled-dependency | Permissive; ships freely. | cleared | Phase 1 PDF renderer + custom annotation layer (Section 26.4). Pin major version (DEC-15). |
 | CodeMirror 6 | MIT | none | bundled-dependency | Permissive; ships freely. | cleared | Phase 1 Markdown/text editor foundation (Sections 13, 26.3). |
 | Yjs | MIT | none | bundled-dependency | Permissive; ships freely. | cleared | Branch 03-08 CRDT document model for opt-in Markdown collaboration. |
+| lib0 | MIT | none | bundled-dependency | Permissive; ships freely. | cleared | Yjs and y-codemirror.next utility dependency; pinned 0.2.119 security floor; license verified from installed package. |
+| Bun | MIT | none | dev-tool | Package manager and build/test runtime; not embedded in HydraLab distributables. | cleared | Pinned 1.4.5 across setup workflows; Linux binary registry license and distribution integrity verified. Bun upstream binary contains its own third-party notices; this is not a transitive license scan. |
+| Vite | MIT | none | dev-tool | Build and local development server; not bundled as a server. | cleared | Version 7.3.8; pin verified from installed package and public registry metadata. |
+| PostCSS | MIT | none | dev-tool | CSS build pipeline. | cleared | Version 8.5.23; license verified from installed package. |
+| nanoid | MIT | none | dev-tool | Transitive dependency of PostCSS. | cleared | Version 3.3.20; license verified from installed package. |
 | y-codemirror.next | MIT | none | bundled-dependency | Permissive; ships freely. | cleared | Branch 03-08 CodeMirror 6 binding for Yjs document sync and remote cursor awareness. |
 | Lezer / @lezer/highlight | MIT | none | bundled-dependency | Permissive; ships freely. | cleared | CodeMirror syntax highlighting support used by the Markdown editor. |
 | Monaco Editor | MIT | none | bundled-dependency | Permissive; ships freely. | cleared | Reference-first for Phase 1; ship only if a raw-code/config/LaTeX surface adopts it. |

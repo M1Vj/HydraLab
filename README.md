@@ -102,14 +102,14 @@ The first Homebrew install compiles a few native dependencies, so it can take a 
 
 ### From source (for development)
 
-**Prerequisites:** macOS, Linux, or Windows — Python 3.11+ with [`uv`](https://docs.astral.sh/uv/), and [Bun](https://bun.sh) 1.x. *(Optional: a Rust toolchain for the Tauri desktop shell.)*
+**Prerequisites:** macOS, Linux, or Windows — Python 3.11+ with [`uv`](https://docs.astral.sh/uv/), and [Bun](https://bun.sh) 1.4.5 (matching `packageManager`). *(Optional: a Rust toolchain for the Tauri desktop shell.)*
 
 ```bash
 git clone https://github.com/M1Vj/HydraLab.git
 cd HydraLab
 
 uv sync        # backend (Python) environment
-bun install    # frontend workspace
+bun install --frozen-lockfile    # frontend workspace
 ```
 
 Then run the backend and frontend, each in its own terminal:

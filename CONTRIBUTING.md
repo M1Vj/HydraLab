@@ -19,14 +19,14 @@ Python is managed with [`uv`](https://docs.astral.sh/uv/); JavaScript/TypeScript
 
 ## Getting set up
 
-Prerequisites: Python 3.11+, `uv`, and `bun`.
+Prerequisites: Python 3.11+, `uv`, and Bun 1.4.5 (matching `packageManager`).
 
 ```sh
 # Backend dependencies
 uv sync
 
 # Frontend dependencies
-bun install
+bun install --frozen-lockfile
 ```
 
 ### Running locally
