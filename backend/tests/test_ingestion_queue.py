@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -105,3 +106,57 @@ def test_resume_after_restart_requeues_interrupted_jobs(tmp_path, monkeypatch):
 
     jobs = client.get("/api/ingestion/jobs").json()["jobs"]
     assert next(job for job in jobs if job["id"] == job_id)["status"] == "queued"
+
+def test_unreadable_queue_head_does_not_block_following_job(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+
+    def enqueue(name, body):
+        response = client.post(
+            "/api/sources/ingest",
+            files={"file": (name, body, "text/markdown")},
+            data={"background": "true"},
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["ingestion"]["state"] == "queued"
+        return payload["ingestion"]["job_id"]
+
+    def jobs():
+        return {job["id"]: job for job in client.get("/api/ingestion/jobs").json()["jobs"]}
+
+    first_body = b"# First\n\nFirst fixture text.\n"
+    first = enqueue("first.md", first_body)
+    second = enqueue("second.md", b"# Second\n\nSecond fixture text.\n")
+    assert first != second
+    assert client.patch(f"/api/ingestion/jobs/{first}/priority", params={"priority": 5}).status_code == 200
+    original = Path(jobs()[first]["source_path"])
+    assert original.read_bytes() == first_body
+    original.unlink()
+    original.mkdir()
+
+    failed = _drain_one()
+    assert failed["job_id"] == first
+    assert failed["state"] == "failed"
+    assert jobs()[first]["status"] == "failed"
+    assert jobs()[first]["progress"] == 0
+    assert jobs()[first]["failure_reason"]
+    assert jobs()[second]["status"] == "queued"
+    assert failed["artifacts"] == []
+
+    completed = _drain_one()
+    assert completed["job_id"] == second
+    assert completed["state"] == "done"
+    assert jobs()[second]["status"] == "done"
+
+    original.rmdir()
+    original.write_bytes(first_body)
+    response = client.post(f"/api/ingestion/jobs/{first}/retry")
+    assert response.status_code == 200
+    assert response.json()["job"]["retry_count"] == 1
+    assert response.json()["job"]["status"] == "queued"
+    retried = _drain_one()
+    assert retried["job_id"] == first
+    assert retried["state"] == "done"
+    assert jobs()[first]["status"] == jobs()[second]["status"] == "done"
+    assert _drain_one() is None

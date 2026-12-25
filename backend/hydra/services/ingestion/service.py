@@ -92,18 +92,8 @@ class IngestionService:
         declared_mime: str = "",
         job: IngestionJob | None = None,
     ) -> dict[str, object]:
-        project_root = project_root.resolve()
-        source_path = source_path.resolve()
-        source = IngestionSource(
-            source_id=source_id,
-            title=title,
-            path=source_path,
-            project_root=project_root,
-            declared_mime=declared_mime,
-        )
+        new_job = job is None
         job = job or IngestionJob(source_id=source_id, source_path=str(source_path), status="queued")
-        original_hash = _sha256_file(source_path) if source_path.exists() else ""
-        job.original_content_hash = original_hash
         job.status = "running"
         job.progress = 5
         job.started_at = _now()
@@ -113,6 +103,22 @@ class IngestionService:
 
         written_paths: list[Path] = []
         try:
+            project_root = project_root.resolve()
+            source_path = source_path.resolve()
+            source = IngestionSource(
+                source_id=source_id,
+                title=title,
+                path=source_path,
+                project_root=project_root,
+                declared_mime=declared_mime,
+            )
+            original_hash = _sha256_file(source_path) if source_path.exists() else ""
+            job.original_content_hash = original_hash
+            if new_job:
+                job.source_path = str(source_path)
+            session.add(job)
+            await session.commit()
+            await session.refresh(job)
             validate_source_file(source_path, declared_mime=declared_mime, limits=self.limits)
             artifact_set = self._convert(source)
             if _sha256_file(source_path) != original_hash:
