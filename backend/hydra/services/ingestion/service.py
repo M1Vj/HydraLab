@@ -284,7 +284,7 @@ class IngestionService:
                 raise RuntimeError("missing ingestion attempt token")
             stmt = stmt.where(IngestionJob.started_at == started_at)
         # No unconditional ORM status write or autoflush before the fence.
-        result = await session.execute(stmt.values(**values).execution_options(synchronize_session=False, autoflush=False))
+        result = await session.exec(stmt.values(**values).execution_options(synchronize_session=False, autoflush=False))
         return getattr(result, "rowcount", -1) == 1
 
     async def _stopped_result(self, session: AsyncSession, job_id: str) -> dict[str, object]:
