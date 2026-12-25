@@ -14,6 +14,7 @@ import { createPanelRegistry, panelChrome, tab, tabStableKey, type PanelConfig, 
 import { PanelErrorBoundary } from "./PanelErrorBoundary";
 import { usePrompt } from "../components/ui/usePrompt";
 import { useWorkspaceStore, type ActiveProject, type RecentProject } from "./store";
+import { resolveConfiguredProject } from "./projectIdentity";
 import { ExplorerPanel } from "./panels/ExplorerPanel";
 import { SourceDiscoveryPanel } from "./panels/SourceDiscoveryPanel";
 import { ResearchChatPanel } from "./panels/ResearchChatPanel";
@@ -52,6 +53,29 @@ function resolveAddTarget(model: Model, location: PanelLocation): { toNodeId: st
 
 export function WorkbenchRoot() {
   const activeProject = useWorkspaceStore((state) => state.activeProject);
+  const setActiveProject = useWorkspaceStore((state) => state.setActiveProject);
+  const [verifiedProject, setVerifiedProject] = useState<ActiveProject | null>(null);
+  const [restoreError, setRestoreError] = useState<Error | null>(null);
+  useEffect(() => {
+    if (!activeProject) {
+      setVerifiedProject(null);
+      return;
+    }
+    if (activeProject === verifiedProject) return;
+    let disposed = false;
+    const stillCurrent = () => !disposed && useWorkspaceStore.getState().activeProject === activeProject;
+    void api.get<{ root: string }>("/api/project/tree?identity_only=true").then((tree) => {
+      if (!stillCurrent()) return;
+      resolveConfiguredProject(tree.root, activeProject);
+      setRestoreError(null);
+      setVerifiedProject(activeProject);
+    }).catch((caught) => {
+      if (!stillCurrent()) return;
+      setRestoreError(caught instanceof Error ? caught : new Error(String(caught)));
+      setActiveProject(null);
+    });
+    return () => { disposed = true; };
+  }, [activeProject, verifiedProject, setActiveProject]);
   const surface = useSurface();
   const mobileEnabled = usePhase3MobileSurfaceEnabled();
   // Phase-3 mobile surface: only when the flag is ON and a touch-primary surface is
@@ -59,7 +83,14 @@ export function WorkbenchRoot() {
   // byte-for-byte unchanged (HL-UX-30/32). WorkbenchShell itself is never modified.
   const useMobileSurface = mobileEnabled && surface !== "desktop";
 
-  if (!activeProject) return <WelcomeSurface />;
+  if (!activeProject) return <WelcomeSurface initialError={restoreError} onOpen={(project) => {
+    setRestoreError(null);
+    setVerifiedProject(project);
+    setActiveProject(project);
+  }} />;
+  if (verifiedProject !== activeProject) {
+    return <main className="welcome-shell"><section className="welcome-panel"><p role="status">Checking configured project…</p></section></main>;
+  }
   if (useMobileSurface) {
     return (
       <WorkspaceDataProvider projectId={activeProject.id}>
@@ -306,21 +337,29 @@ function ActivityBar({ openPanel, reviewCount }: { openPanel: (id: PanelId) => v
   );
 }
 
-function WelcomeSurface() {
-  const setActiveProject = useWorkspaceStore((state) => state.setActiveProject);
+function WelcomeSurface({ initialError, onOpen }: { initialError: Error | null; onOpen: (project: ActiveProject) => void }) {
   const recentProjects = useWorkspaceStore((state) => state.recentProjects);
   const removeRecentProject = useWorkspaceStore((state) => state.removeRecentProject);
-  const [wizardOpen, setWizardOpen] = useState(false);
   const [missing, setMissing] = useState<RecentProject | null>(null);
-  const [error, setError] = useState<Error | null>(null);
+  const [error, setError] = useState<Error | null>(initialError);
+  const [opening, setOpening] = useState(false);
+  const generation = useRef(0);
+  useEffect(() => { setError(initialError); }, [initialError]);
+  useEffect(() => () => { generation.current += 1; }, []);
 
-  async function openBackendProject() {
+  async function openBackendProject(requested?: RecentProject) {
+    const request = ++generation.current;
+    setOpening(true);
     setError(null);
+    setMissing(null);
     try {
-      const tree = await api.get<{ root: string }>("/api/project/tree");
-      setActiveProject({ id: "default", path: tree.root, name: tree.root.split("/").pop() || "HydraLab Project" });
+      const tree = await api.get<{ root: string }>("/api/project/tree?identity_only=true");
+      if (request !== generation.current) return;
+      onOpen(resolveConfiguredProject(tree.root, requested));
     } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
+      if (request === generation.current) setError(caught instanceof Error ? caught : new Error(String(caught)));
+    } finally {
+      if (request === generation.current) setOpening(false);
     }
   }
 
@@ -330,19 +369,20 @@ function WelcomeSurface() {
         <p className="eyebrow">HydraLab</p>
         <h1>Research workbench</h1>
         <div className="welcome-actions" aria-label="Primary project actions">
-          <button className="primary-action" onClick={() => setWizardOpen(true)}><Plus size={16} /> Create project</button>
-          <button className="primary-action" onClick={() => void openBackendProject()}><FolderOpen size={16} /> Open existing folder</button>
+          <button className="primary-action" disabled aria-describedby="project-provisioning-unavailable"><Plus size={16} /> Create project</button>
+          <button className="primary-action" disabled={opening} onClick={() => void openBackendProject()}><FolderOpen size={16} /> Open existing folder</button>
           <section className="recent-list" aria-label="Recent projects">
             <h2>Recent projects</h2>
             {recentProjects.length === 0 ? <p>No recent projects</p> : recentProjects.map((recent) => (
-              <button key={recent.path} className="recent-row" onClick={() => (recent.exists === false ? setMissing(recent) : setActiveProject(recent))}>
+              <button key={recent.path} className="recent-row" disabled={opening} onClick={() => (recent.exists === false ? setMissing(recent) : void openBackendProject(recent))}>
                 <span><strong>{recent.name}</strong><small>{recent.path}</small></span>
                 <small>{new Date(recent.lastOpenedAt).toLocaleString()}</small>
               </button>
             ))}
           </section>
         </div>
-        <p className="helper-text">Project provisioning through the backend arrives in a later branch if no create route is exposed by this backend.</p>
+        <p id="project-provisioning-unavailable" className="helper-text">Creating projects is not available in this workspace yet. Open the project configured by the running backend.</p>
+        {opening && <p role="status">Checking configured project…</p>}
         {missing && (
           <div className="panel-state failure">
             <strong>folder not found</strong>
@@ -351,38 +391,9 @@ function WelcomeSurface() {
             <button onClick={() => removeRecentProject(missing.path)}>Remove from recents</button>
           </div>
         )}
-        {error && <div className="panel-state failure"><strong>Open failed</strong><span>{error.message}</span></div>}
+        {error && <div className="panel-state failure" role="alert"><strong>Open failed</strong><span>{error.message}</span></div>}
       </section>
-      {wizardOpen && <ProjectWizard onClose={() => setWizardOpen(false)} onCreate={setActiveProject} />}
     </main>
-  );
-}
-
-function ProjectWizard({ onClose, onCreate }: { onClose: () => void; onCreate: (project: ActiveProject) => void }) {
-  const [name, setName] = useState("");
-  const [folder, setFolder] = useState("");
-  return (
-    <div className="dialog-overlay">
-      <form
-        className="project-wizard"
-        onSubmit={(event) => {
-          event.preventDefault();
-          onCreate({ id: "default", name: name || "HydraLab Project", path: folder || "local-wizard-project" });
-          onClose();
-        }}
-      >
-        <h2>Create project</h2>
-        <label>Project name<input value={name} onChange={(event) => setName(event.target.value)} /></label>
-        <label>Folder<input value={folder} onChange={(event) => setFolder(event.target.value)} placeholder="Choose folder in the desktop shell" /></label>
-        <details>
-          <summary>Advanced options</summary>
-          <label><input type="checkbox" defaultChecked /> Git init for new HydraLab-created project</label>
-          <label><input type="checkbox" defaultChecked /> Offline-first privacy defaults</label>
-          <p>Provider setup and Chrome extension pairing remain optional.</p>
-        </details>
-        <footer><button type="button" onClick={onClose}>Cancel</button><button type="submit">Create project</button></footer>
-      </form>
-    </div>
   );
 }
 
