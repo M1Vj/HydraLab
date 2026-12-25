@@ -116,9 +116,11 @@ test("failed move rolls back only its ID, locks same-task actions, and retries a
   expect(reads).toBe(1);
   expect(await retry()).toBe(false);
   expect(await move("a", "review", deferred<TaskRecord>())).toBe(false);
-  loaded.resolve([A, accepted, completedC, created]); await refreshing;
+  // A rejected transport response is not proof the server rejected the write.
+  const serverA = {...A, column: "done", detail: "Accepted before response was lost"};
+  loaded.resolve([serverA, accepted, completedC, created]); await refreshing;
   expect(reads).toBe(1); expect(requests).toEqual(["a", "accept-b", "c"]);
-  expect(rows).toEqual([A, accepted, completedC, created]);
+  expect(rows).toEqual([serverA, accepted, completedC, created]);
   expect(pendingHistory.at(-1)?.size).toBe(0);
 });
 
