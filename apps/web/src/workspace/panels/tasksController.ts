@@ -55,6 +55,7 @@ export function createTaskMutationGate() {
     finish(key: TaskMutationKey) { pending.delete(key); },
     snapshot() { return new Set(pending); },
     requireReload() { needsReload = true; },
+    needsReload: () => needsReload,
     beginReload() {
       if (loading || pending.size) return false;
       loading = true;
@@ -109,6 +110,7 @@ export async function runTaskReload(options: {
   request: () => Promise<TaskRecord[]>;
   onStart: () => void;
   onSuccess: (tasks: TaskRecord[]) => void;
+  onReconciled?: () => void;
   onFailure: (error: unknown) => void;
   onFinish: () => void;
 }): Promise<boolean> {
@@ -117,6 +119,7 @@ export async function runTaskReload(options: {
   try {
     options.onStart();
     options.onSuccess(await options.request());
+    if (options.gate.needsReload()) options.onReconciled?.();
     succeeded = true;
   } catch (error) {
     options.onFailure(error);

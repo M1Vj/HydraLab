@@ -124,6 +124,31 @@ test("failed move rolls back only its ID, locks same-task actions, and retries a
   expect(pendingHistory.at(-1)?.size).toBe(0);
 });
 
+test("lost create and draft responses refresh dependent views only after recovery", async () => {
+  for (const key of [Symbol("create"), "draft-id"]) {
+    const gate = createTaskMutationGate();
+    const events: string[] = [];
+    const reload = (fail = false) => runTaskReload({
+      gate,
+      request: async () => { if (fail) throw new Error("offline"); return []; },
+      onStart: () => {}, onFailure: () => {}, onFinish: () => {},
+      onSuccess: () => { events.push("board"); },
+      onReconciled: () => { events.push("objects", "review"); },
+    });
+    await reload();
+    await runTaskMutation({
+      gate, key, pendingChanged: () => {},
+      request: async () => { throw new Error("response lost"); },
+      onSuccess: () => {}, onFailure: () => {}, onCommitFailure: () => {},
+    });
+    await reload(true);
+    expect(events).toEqual(["board"]);
+    await reload();
+    await reload();
+    expect(events).toEqual(["board", "board", "objects", "review", "board"]);
+  }
+});
+
 test("successful mutation callback failure never rolls back committed row; failed reload keeps writes blocked", async () => {
   const gate = createTaskMutationGate();
   let rows = [task({id: "a"})];

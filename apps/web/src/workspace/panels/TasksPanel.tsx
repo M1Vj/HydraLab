@@ -42,6 +42,7 @@ export function TasksPanel({ announce }: PanelComponentProps) {
       request: async () => (await api.get<{ tasks: TaskRecord[] }>("/api/tasks?state=all")).tasks,
       onStart: () => { setLoading(true); setError(null); },
       onSuccess: (loaded) => updateTasks(() => loaded),
+      onReconciled: () => { objects.reload(); review.reload(); },
       onFailure: reportError,
       onFinish: () => setLoading(false),
     });
