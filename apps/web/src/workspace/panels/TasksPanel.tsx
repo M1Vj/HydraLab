@@ -1,78 +1,82 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Plus, X } from "lucide-react";
 import { api, type TaskRecord } from "../../lib/api";
 import type { PanelComponentProps } from "../panelRegistry";
 import { EmptyState, FailureState, LoadingState, PanelScaffold } from "./PanelState";
 import { useWorkspaceData } from "../data";
-import { KANBAN_COLUMNS, activeTasks, collectTags, draftTasks, filterByTag, groupByColumn } from "./tasksController";
+import { KANBAN_COLUMNS, activeTasks, collectTags, draftTasks, filterByTag, groupByColumn, createTaskMutationGate, runTaskMutation, runTaskReload, moveTaskWithRollback, type TaskMutationKey } from "./tasksController";
 
 export function TasksPanel({ announce }: PanelComponentProps) {
   const { objects, review } = useWorkspaceData();
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const tasksRef = useRef<TaskRecord[]>([]);
+  const [gate] = useState(createTaskMutationGate);
+  const [pending, setPending] = useState<ReadonlySet<TaskMutationKey>>(() => new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
 
+  function updateTasks(update: (current: TaskRecord[]) => TaskRecord[]) {
+    const next = update(tasksRef.current);
+    tasksRef.current = next;
+    setTasks(next);
+  }
+  function reportError(caught: unknown) {
+    setError(caught instanceof Error ? caught : new Error(String(caught)));
+  }
+  function reportCommitError(caught: unknown) {
+    const detail = caught instanceof Error ? caught.message : String(caught);
+    setError(new Error("Task request succeeded, but updating the local board or notifications failed. Retry refresh: " + detail));
+  }
+  function replaceTask(id: string, updated: TaskRecord) {
+    if (updated.id !== id) throw new Error("Task response identity did not match the request.");
+    updateTasks((current) => current.map((item) => item.id === id ? updated : item));
+  }
   useEffect(() => {
     void loadTasks();
   }, []);
 
   async function loadTasks() {
-    setLoading(true);
-    setError(null);
-    try {
-      const payload = await api.get<{ tasks: TaskRecord[] }>("/api/tasks?state=all");
-      setTasks(payload.tasks);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
-    } finally {
-      setLoading(false);
-    }
+    await runTaskReload({
+      gate,
+      request: async () => (await api.get<{ tasks: TaskRecord[] }>("/api/tasks?state=all")).tasks,
+      onStart: () => { setLoading(true); setError(null); },
+      onSuccess: (loaded) => updateTasks(() => loaded),
+      onReconciled: () => { objects.reload(); review.reload(); },
+      onFailure: reportError,
+      onFinish: () => setLoading(false),
+    });
   }
-
   async function createTask() {
-    try {
-      const created = await api.post<TaskRecord>("/api/tasks", { title: "Untitled task", column: "to_do" });
-      setTasks((current) => [...current, created]);
-      objects.reload();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
-    }
+    await runTaskMutation({
+      gate, key: Symbol("create"), pendingChanged: setPending,
+      request: () => api.post<TaskRecord>("/api/tasks", { title: "Untitled task", column: "to_do" }),
+      onSuccess: (created) => { updateTasks((current) => [...current, created]); objects.reload(); },
+      onFailure: reportError, onCommitFailure: reportCommitError,
+    });
   }
-
   async function moveTask(task: TaskRecord, column: string) {
-    const previous = tasks;
-    setTasks(moveTaskOptimistically(tasks, task.id, column));
-    try {
-      const updated = await api.patch<TaskRecord>(`/api/tasks/${encodeURIComponent(task.id)}`, { column });
-      setTasks((current) => current.map((item) => (item.id === updated.id ? updated : item)));
-      announce(`Moved task to ${column}`);
-    } catch (caught) {
-      setTasks(previous);
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
-    }
+    await moveTaskWithRollback({
+      gate, taskId: task.id, column, current: () => tasksRef.current,
+      update: updateTasks, pendingChanged: setPending,
+      request: () => api.patch<TaskRecord>(`/api/tasks/${encodeURIComponent(task.id)}`, { column }),
+      onSuccess: () => announce(`Moved task to ${column}`),
+      onFailure: reportError, onCommitFailure: reportCommitError,
+    });
   }
-
-  async function acceptDraft(task: TaskRecord) {
-    try {
-      const updated = await api.post<TaskRecord>(`/api/tasks/${encodeURIComponent(task.id)}/accept`);
-      setTasks((current) => current.map((item) => (item.id === updated.id ? updated : item)));
-      announce(`Accepted task ${task.title}`);
-      review.reload();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
-    }
-  }
-
-  async function dismissDraft(task: TaskRecord) {
-    try {
-      const updated = await api.post<TaskRecord>(`/api/tasks/${encodeURIComponent(task.id)}/dismiss`);
-      setTasks((current) => current.map((item) => (item.id === updated.id ? updated : item)));
-      announce(`Dismissed task ${task.title}`);
-      review.reload();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error(String(caught)));
-    }
+  async function settleDraft(task: TaskRecord, action: "accept" | "dismiss") {
+    const current = tasksRef.current.find((item) => item.id === task.id);
+    if (current?.lifecycle_state !== "draft") return;
+    await runTaskMutation({
+      gate, key: task.id, pendingChanged: setPending,
+      request: () => api.post<TaskRecord>(`/api/tasks/${encodeURIComponent(task.id)}/${action}`),
+      onSuccess: (updated) => {
+        replaceTask(task.id, updated);
+        announce(`${action === "accept" ? "Accepted" : "Dismissed"} task ${current.title}`);
+        review.reload();
+      },
+      onFailure: reportError, onCommitFailure: reportCommitError,
+    });
   }
 
   const active = useMemo(() => filterByTag(activeTasks(tasks), tagFilter), [tasks, tagFilter]);
@@ -81,7 +85,12 @@ export function TasksPanel({ announce }: PanelComponentProps) {
   const tags = useMemo(() => collectTags(tasks), [tasks]);
 
   if (loading) return <LoadingState title="Loading tasks" />;
-  if (error) return <FailureState error={error} onRetry={loadTasks} />;
+  if (error) return (
+    <>
+      <FailureState error={error} onRetry={pending.size ? undefined : loadTasks} />
+      {pending.size > 0 && <p role="status">Waiting for pending task changes before retry.</p>}
+    </>
+  );
 
   return (
     <PanelScaffold title="Tasks">
@@ -111,10 +120,10 @@ export function TasksPanel({ announce }: PanelComponentProps) {
               <strong>{task.title}</strong>
               {task.review_category && <small className="review-flag">needs review: {task.review_category}</small>}
               <div className="task-badge-actions">
-                <button onClick={() => void acceptDraft(task)} aria-label={`Accept ${task.title}`}>
+                <button disabled={pending.has(task.id)} onClick={() => void settleDraft(task, "accept")} aria-label={`Accept ${task.title}`}>
                   <Check size={13} /> Accept
                 </button>
-                <button onClick={() => void dismissDraft(task)} aria-label={`Dismiss ${task.title}`}>
+                <button disabled={pending.has(task.id)} onClick={() => void settleDraft(task, "dismiss")} aria-label={`Dismiss ${task.title}`}>
                   <X size={13} /> Dismiss
                 </button>
               </div>
@@ -131,7 +140,10 @@ export function TasksPanel({ announce }: PanelComponentProps) {
             <section key={column.id} className="kanban-column">
               <h3>{column.label}</h3>
               {(byColumn[column.id] ?? []).map((task) => (
-                <article key={task.id} className="task-card" draggable onDragStart={(event) => event.dataTransfer.setData("task/id", task.id)}>
+                <article key={task.id} className="task-card" draggable={!pending.has(task.id)} onDragStart={(event) => {
+                  if (pending.has(task.id)) { event.preventDefault(); return; }
+                  event.dataTransfer.setData("task/id", task.id);
+                }}>
                   <strong>{task.title}</strong>
                   {task.detail && <p>{task.detail}</p>}
                   <div className="task-meta">
@@ -143,7 +155,7 @@ export function TasksPanel({ announce }: PanelComponentProps) {
                       </span>
                     ))}
                   </div>
-                  <select value={task.column} onChange={(event) => void moveTask(task, event.target.value)} aria-label={`Move ${task.title}`}>
+                  <select value={task.column} disabled={pending.has(task.id)} onChange={(event) => void moveTask(task, event.target.value)} aria-label={`Move ${task.title}`}>
                     {KANBAN_COLUMNS.map((choice) => (
                       <option key={choice.id} value={choice.id}>
                         {choice.label}
@@ -168,6 +180,4 @@ export function TasksPanel({ announce }: PanelComponentProps) {
   );
 }
 
-export function moveTaskOptimistically(tasks: TaskRecord[], taskId: string, column: string): TaskRecord[] {
-  return tasks.map((task) => (task.id === taskId ? { ...task, column } : task));
-}
+export { moveTaskOptimistically } from "./tasksController";
