@@ -13,7 +13,7 @@ from hydra.reproducibility.manifest import (
     MANUSCRIPT_MANIFEST_SCHEMA,
     canonical_content_hash,
 )
-from hydra.reproducibility.verifier import verify_manuscript_package
+from hydra.reproducibility.verifier import ManifestVerifier, verify_manuscript_package
 
 
 @pytest.mark.parametrize("filename", [MANUSCRIPT_MANIFEST_NAME, EVIDENCE_APPENDIX_NAME])
@@ -42,6 +42,18 @@ def test_nonregular_package_metadata_is_rejected_without_read(tmp_path, monkeypa
     assert not result.ok
     assert result.hash_mismatches == [filename]
     assert target.exists()
+
+
+@pytest.mark.asyncio
+async def test_verifier_rejects_directory_with_nested_valid_manifest(tmp_path):
+    directory = tmp_path / MANUSCRIPT_MANIFEST_NAME
+    directory.mkdir()
+    (directory / MANUSCRIPT_MANIFEST_NAME).write_text(
+        json.dumps({"schema": MANUSCRIPT_MANIFEST_SCHEMA}), encoding="utf-8",
+    )
+    result = await ManifestVerifier().verify(tmp_path)
+    assert not result.ok
+    assert result.hash_mismatches == [MANUSCRIPT_MANIFEST_NAME]
 
 
 def test_regular_v1_manifest_still_verifies(tmp_path):

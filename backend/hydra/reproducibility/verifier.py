@@ -58,7 +58,8 @@ class ManifestVerifier:
                 or manuscript_path.exists()
                 or (path / EVIDENCE_APPENDIX_NAME).exists()
             ):
-                return verify_manuscript_package(manuscript_path, project_root=project_root)
+                # Resolve the manifest exactly once inside the package helper.
+                return verify_manuscript_package(path, project_root=project_root)
         bundle_dir, manifest = _load_manifest(bundle_path_or_manifest)
         if manifest.get("schema") in (MANUSCRIPT_MANIFEST_SCHEMA, EVIDENCE_MANIFEST_SCHEMA):
             return _verify_manuscript_manifest(bundle_dir, manifest, project_root=project_root)
