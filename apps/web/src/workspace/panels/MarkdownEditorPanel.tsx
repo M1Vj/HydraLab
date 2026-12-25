@@ -82,7 +82,7 @@ export function MarkdownEditorPanel({ config, announce }: PanelComponentProps) {
     } else {
       await api.put(`/api/notes/${encodeURIComponent(note.id)}`, { title: note.title, body: nextContent, source_id: note.source_id ?? null });
     }
-    setContent(nextContent);
+    // onChange owns the current draft; a completed request may contain older text.
     review.reload();
   }
 

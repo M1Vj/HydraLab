@@ -98,3 +98,92 @@ test("layout drag changes persisted JSON", async ({ page }) => {
   const after = await page.evaluate(() => localStorage.getItem("hydralab-workspace"));
   expect(after).not.toEqual(before);
 });
+
+test("a late note save preserves newer edits and a rejected save can retry", async ({ page }) => {
+  const note = {
+    id: "synthetic-late-save",
+    title: "Synthetic late-save note",
+    body: "initial",
+    source_id: null,
+    project_id: "default",
+  };
+  const sent: string[] = [];
+  let releaseLate!: () => void;
+  const late = new Promise<void>((resolve) => { releaseLate = resolve; });
+  // Freeze Date.now for the focused editor, not the timers. Explicit keyboard
+  // saves keep the sequence deterministic instead of racing idle autosave.
+  await page.clock.setFixedTime(new Date("2026-01-01T00:00:00Z"));
+  await page.route("**/api/collaboration/settings?*", (route) => route.fulfill({ json: { enabled: false } }));
+  await page.route("**/api/notes", async (route) => {
+    if (route.request().method() === "POST") await route.fulfill({ json: note });
+    else await route.continue();
+  });
+  await page.route(`**/api/notes/${note.id}`, async (route) => {
+    if (route.request().method() !== "PUT") {
+      await route.fulfill({ json: note });
+      return;
+    }
+    const body = route.request().postDataJSON() as { title: string; body: string; source_id: string | null };
+    sent.push(body.body);
+    expect(body.title).toBe(note.title);
+    expect(body.source_id).toBeNull();
+    if (sent.length === 2) await late;
+    if (sent.length === 4) {
+      await route.fulfill({ status: 503, json: { detail: "Synthetic failure" } });
+      return;
+    }
+    await route.fulfill({ json: { ...note, body: body.body } });
+  });
+  try {
+    await page.getByRole("button", { name: "Open existing folder" }).click();
+    await page.getByRole("button", { name: "Explorer", exact: true }).click();
+    await page.getByRole("region", { name: "Explorer", exact: true }).getByRole("button", { name: "New note", exact: true }).click();
+    const empty = page.locator(".panel-state.empty").filter({ hasText: "No note open" });
+    await empty.getByRole("button", { name: "New note", exact: true }).click();
+    const panel = page.getByRole("region", { name: note.title, exact: true });
+    const editor = panel.locator(".cm-content");
+    const status = panel.locator(".save-indicator");
+    await editor.click();
+
+    async function edit(value: string) {
+      await editor.press("ControlOrMeta+A");
+      await page.keyboard.insertText(value);
+      await expect(editor).toHaveText(value);
+    }
+    const save = () => editor.press("ControlOrMeta+S");
+
+    await edit("ordinary save");
+    await save();
+    await expect.poll(() => sent.slice()).toEqual(["ordinary save"]);
+    await expect(status).toHaveText("saved");
+
+    await edit("first draft");
+    await save();
+    await expect.poll(() => sent.slice()).toEqual(["ordinary save", "first draft"]);
+    await edit("newer draft");
+    await expect(status).toHaveText("unsaved");
+    releaseLate();
+    await expect(status).toHaveText("unsaved");
+    // Wait for the delayed response to reach the application before the next
+    // keyboard save; the following request must carry the newer contents.
+    await expect(editor).toHaveText("newer draft");
+    // A request still in flight makes save a no-op. Retry the keyboard action
+    // only until it is accepted, with the existing same-request exclusion.
+    await expect(async () => {
+      if (sent.length === 2) await save();
+      expect(sent.slice()).toEqual(["ordinary save", "first draft", "newer draft"]);
+    }).toPass();
+    await expect(status).toHaveText("saved");
+    await expect(editor).toHaveText("newer draft");
+
+    await edit("retry draft");
+    await save();
+    await expect(status).toHaveText("failed");
+    await expect(editor).toHaveText("retry draft");
+    await save();
+    await expect(status).toHaveText("saved");
+    expect(sent).toEqual(["ordinary save", "first draft", "newer draft", "retry draft", "retry draft"]);
+  } finally {
+    releaseLate();
+  }
+});
