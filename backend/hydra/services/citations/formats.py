@@ -109,16 +109,22 @@ def parse_citation_authors(author_field: str) -> list[dict[str, str]]:
     return people
 
 
-def _csl_authors_to_string(authors: Any) -> str:
-    names: list[str] = []
+def _csl_author_names(authors: Any) -> list[tuple[str, bool]]:
+    names: list[tuple[str, bool]] = []
     for person in authors or []:
         if isinstance(person, dict):
+            literal = person.get("literal")
+            if isinstance(literal, str) and literal.strip():
+                names.append((literal.strip(), True))
+                continue
             family = person.get("family", "").strip()
             given = person.get("given", "").strip()
-            names.append(f"{family}, {given}".strip(", ") if family or given else "")
+            name = f"{family}, {given}".strip(", ") if family or given else ""
         else:
-            names.append(str(person))
-    return " and ".join(name for name in names if name)
+            name = str(person)
+        if name:
+            names.append((name, False))
+    return names
 
 
 def _year_from_csl(item: dict[str, Any]) -> str:
@@ -242,7 +248,11 @@ def csl_json_to_bibtex(items: list[dict[str, Any]]) -> str:
         if item.get("title"):
             entry["title"] = _escape_bibtex_value(str(item["title"]))
         if item.get("author"):
-            entry["author"] = _escape_bibtex_value(_csl_authors_to_string(item["author"]))
+            # Escape literal contents, then add structural grouping for corporate names.
+            entry["author"] = " and ".join(
+                "{" + _escape_bibtex_value(name) + "}" if literal else _escape_bibtex_value(name)
+                for name, literal in _csl_author_names(item["author"])
+            )
         year = _year_from_csl(item)
         if year:
             entry["year"] = year
@@ -324,7 +334,12 @@ def csl_json_to_ris(items: list[dict[str, Any]]) -> str:
             entry["id"] = str(item["id"])
         if item.get("title"):
             entry["title"] = str(item["title"])
-        authors = [name for name in _csl_authors_to_string(item.get("author")).split(" and ") if name]
+        authors = []
+        for name, literal in _csl_author_names(item.get("author")):
+            if literal:
+                authors.append(name)
+            else:
+                authors.extend(part for part in name.split(" and ") if part)
         if authors:
             entry["authors"] = authors
         year = _year_from_csl(item)

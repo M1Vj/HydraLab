@@ -268,3 +268,35 @@ def test_api_export_zip_scrubs_secrets_from_notes_and_metadata(tmp_path, monkeyp
     assert secret not in metadata_text
     assert "[REDACTED-SECRET]" in note_text
     assert "[REDACTED-SECRET]" in metadata_text
+
+@pytest.mark.parametrize(("authors", "display", "bib", "ris"), [
+    ([{"literal": "Example Research and Review Council"}],
+     "Example Research and Review Council", "{Example Research and Review Council}",
+     ["Example Research and Review Council"]),
+    ([{"family": "Doe", "given": "Jane"}, {"literal": "Example Research and Review Council"}],
+     "Doe, Jane; Example Research and Review Council", "Doe, Jane and {Example Research and Review Council}",
+     ["Doe, Jane", "Example Research and Review Council"]),
+    ([{"family": "Doe", "given": "Jane"}], "Doe, Jane", "Doe, Jane", ["Doe, Jane"]),
+])
+def test_csl_author_export_preserves_institutional_attribution(tmp_path, monkeypatch, authors, display, bib, ris):
+    import bibtexparser
+    import rispy
+
+    client = _client(tmp_path, monkeypatch)
+    item = {"id": "fictional", "type": "report", "title": "Fictional report", "author": authors,
+            "issued": {"date-parts": [[2024]]}}
+    result = client.post("/api/sources/import", json={"format": "csl-json", "content": json.dumps([item])})
+    assert result.status_code == 200
+    imported = result.json()["imported"][0]
+    assert imported["authors"] == display
+    assert imported["csl_json"]["author"] == authors
+
+    for fmt in ("csl", "bibtex", "ris"):
+        exported = client.post("/api/export/citations", json={"format": fmt, "source_ids": [imported["id"]]})
+        assert exported.status_code == 200
+        if fmt == "csl":
+            assert json.loads(exported.text)[0]["author"] == authors
+        elif fmt == "bibtex":
+            assert bibtexparser.loads(exported.text).entries[0]["author"] == bib
+        else:
+            assert rispy.loads(exported.text)[0]["authors"] == ris
