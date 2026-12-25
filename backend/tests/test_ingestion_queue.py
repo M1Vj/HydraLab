@@ -218,7 +218,7 @@ def test_unreadable_retry_does_not_retain_previous_attempt_hash(tmp_path, monkey
     assert _drain_one() is None
 
 
-@pytest.mark.parametrize("phase", ["preflight", "final"])
+@pytest.mark.parametrize("phase", ["preflight", "final", "preflight_retry"])
 def test_committed_cancel_wins_before_ingestion_failure_or_publication(tmp_path, monkeypatch, phase):
     from sqlmodel import select
     from hydra.database.models import IngestionArtifact, IngestionJob, LexicalIndexEntry
@@ -248,6 +248,11 @@ def test_committed_cancel_wins_before_ingestion_failure_or_publication(tmp_path,
         assert receipt.status_code == 200
         assert receipt.json()["job"]["failure_reason"] == "cancelled"
         cancel_calls.append(job_id)
+        if phase == "preflight_retry":
+            retry = client.post(f"/api/ingestion/jobs/{job_id}/retry")
+            assert retry.status_code == 200
+            assert retry.json()["job"]["status"] == "queued"
+            assert retry.json()["job"]["retry_count"] == 1
 
     def cancel_then_hash_error(path):
         assert path == original.resolve()
@@ -266,7 +271,7 @@ def test_committed_cancel_wins_before_ingestion_failure_or_publication(tmp_path,
         )
 
     with monkeypatch.context() as patch:
-        if phase == "preflight":
+        if phase.startswith("preflight"):
             patch.setattr(ingestion_module, "_sha256_file", cancel_then_hash_error)
         else:
             patch.setattr(IngestionService, "_convert", cancel_then_convert)
@@ -274,7 +279,11 @@ def test_committed_cancel_wins_before_ingestion_failure_or_publication(tmp_path,
     assert cancel_calls == [job_id]
     assert result["job_id"] == job_id
     assert result["state"] == "failed"
-    assert result["reason"] == "cancelled"
+    if phase == "preflight_retry":
+        assert result["stored_status"] == "queued"
+        assert result["reason"] == "ingestion attempt no longer current"
+    else:
+        assert result["reason"] == "cancelled"
     assert result["artifacts"] == []
 
     async def verify():
@@ -282,12 +291,18 @@ def test_committed_cancel_wins_before_ingestion_failure_or_publication(tmp_path,
             job = await session.get(IngestionJob, job_id)
             rows = (await session.exec(select(IngestionArtifact).where(IngestionArtifact.job_id == job_id))).all()
             index = (await session.exec(select(LexicalIndexEntry).where(LexicalIndexEntry.source_id == source_id))).all()
-            assert (job.status, job.failure_reason) == ("failed", "cancelled")
+            if phase == "preflight_retry":
+                assert (job.status, job.retry_count, job.failure_reason) == ("queued", 1, "")
+            else:
+                assert (job.status, job.failure_reason) == ("failed", "cancelled")
             assert not rows and not index
     asyncio.run(verify())
     assert original.read_bytes() == original_bytes
     derived = tmp_path / "sources" / "derived" / source_id
     assert not any(p.is_file() for p in derived.rglob("*"))
+    if phase == "preflight_retry":
+        retried = _drain_one()
+        assert retried["job_id"] == job_id and retried["state"] == "done"
     assert _drain_one() is None
 
 
