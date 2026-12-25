@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 PROTECTED_CONTEXT_NAMES = {"SOUL.md", "USER.md", "MEMORY.md", "HYDRA.md"}
+_PROTECTED_CONTEXT_CASEFOLDED = frozenset(name.casefold() for name in PROTECTED_CONTEXT_NAMES)
 ALLOWED_PREFIXES = ("notes/", "writing/manuscripts/")
 SECRET_MARKERS = (
     "api_key",
@@ -49,7 +50,7 @@ class SyncExclusionFilter:
             return ExclusionDecision(False, ".hydralab private cache")
         if lower_path.startswith("outputs/") or "/outputs/" in lower_path:
             return ExclusionDecision(False, "outputs are not collaborative targets")
-        if name in PROTECTED_CONTEXT_NAMES:
+        if name.casefold() in _PROTECTED_CONTEXT_CASEFOLDED:
             return ExclusionDecision(False, "protected context file")
         if lower_path.endswith(".log") or "/logs/" in lower_path or lower_path.startswith("logs/"):
             return ExclusionDecision(False, "local-only log")
