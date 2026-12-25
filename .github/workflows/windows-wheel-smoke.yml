@@ -7,6 +7,7 @@ on:
       - '.github/workflows/windows-wheel-smoke.yml'
       - 'scripts/build_release.py'
       - 'scripts/smoke_installed_wheel.py'
+      - 'scripts/test_smoke_installed_wheel.py'
       - 'pyproject.toml'
       - 'README.md'
       - 'uv.lock'
@@ -41,6 +42,9 @@ jobs:
         with:
           bun-version: '1.4.5'
 
+      - name: Verify offline smoke harness controls
+        run: uv run --no-project --python 3.11 python -m unittest discover -s scripts -p test_smoke_installed_wheel.py
+
       - name: Build the same wheel as the release workflow
         shell: pwsh
         run: |
@@ -58,6 +62,7 @@ jobs:
           Get-FileHash -Algorithm SHA256 -LiteralPath $wheel
           $scratch = Join-Path $env:RUNNER_TEMP "hydralab-wheel-$([guid]::NewGuid())"
           New-Item -ItemType Directory -Path $scratch | Out-Null
+          $smokeCompleted = $false
           try {
             $req = Join-Path $scratch 'requirements.txt'
             $venv = Join-Path $scratch 'venv'
@@ -75,7 +80,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $python -I $check $wheel
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $smokeCompleted = $true
           }
           finally {
-            Remove-Item -LiteralPath $scratch -Recurse -Force
+            if ($smokeCompleted) {
+              Remove-Item -LiteralPath $scratch -Recurse -Force
+            } else {
+              Write-Warning 'Wheel smoke did not confirm completion; retaining owned scratch for runner cleanup.'
+            }
           }
