@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hydra.app import create_app, hydra_project_root
@@ -215,3 +216,153 @@ def test_unreadable_retry_does_not_retain_previous_attempt_hash(tmp_path, monkey
     assert (digest, status, stored_path) == (hashlib.sha256(replacement).hexdigest(), "done", source_path)
     assert artifacts > 0
     assert _drain_one() is None
+
+
+@pytest.mark.parametrize("phase", ["preflight", "final"])
+def test_committed_cancel_wins_before_ingestion_failure_or_publication(tmp_path, monkeypatch, phase):
+    from sqlmodel import select
+    from hydra.database.models import IngestionArtifact, IngestionJob, LexicalIndexEntry
+    from hydra.services.ingestion import service as ingestion_module
+    from hydra.services.ingestion.service import IngestionService
+    from hydra.services.ingestion.types import ArtifactPayload, ArtifactSet
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+    original_bytes = b"# Fictional cancellation probe\n\nLocal fixture.\n"
+    response = client.post(
+        "/api/sources/ingest",
+        files={"file": ("cancel.md", original_bytes, "text/markdown")},
+        data={"background": "true"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    job_id, source_id = payload["ingestion"]["job_id"], payload["source"]["id"]
+    queued = next(job for job in client.get("/api/ingestion/jobs").json()["jobs"] if job["id"] == job_id)
+    original = Path(queued["source_path"])
+    cancel_calls = []
+
+    def cancel():
+        before = next(job for job in client.get("/api/ingestion/jobs").json()["jobs"] if job["id"] == job_id)
+        assert before["status"] == "running"
+        receipt = client.post(f"/api/ingestion/jobs/{job_id}/cancel")
+        assert receipt.status_code == 200
+        assert receipt.json()["job"]["failure_reason"] == "cancelled"
+        cancel_calls.append(job_id)
+
+    def cancel_then_hash_error(path):
+        assert path == original.resolve()
+        cancel()
+        raise OSError("synthetic preflight fault after committed cancel")
+
+    def cancel_then_convert(self, source):
+        cancel()
+        return ArtifactSet(
+            engine="synthetic",
+            artifacts=[ArtifactPayload(
+                kind="markdown", engine="synthetic",
+                relative_path=f"sources/derived/{source_id}/cancel-probe.md",
+                content=b"# Synthetic extracted text", extraction_confidence=1.0,
+            )],
+        )
+
+    with monkeypatch.context() as patch:
+        if phase == "preflight":
+            patch.setattr(ingestion_module, "_sha256_file", cancel_then_hash_error)
+        else:
+            patch.setattr(IngestionService, "_convert", cancel_then_convert)
+        result = _drain_one()
+    assert cancel_calls == [job_id]
+    assert result["job_id"] == job_id
+    assert result["state"] == "failed"
+    assert result["reason"] == "cancelled"
+    assert result["artifacts"] == []
+
+    async def verify():
+        async with get_session_maker()() as session:
+            job = await session.get(IngestionJob, job_id)
+            rows = (await session.exec(select(IngestionArtifact).where(IngestionArtifact.job_id == job_id))).all()
+            index = (await session.exec(select(LexicalIndexEntry).where(LexicalIndexEntry.source_id == source_id))).all()
+            assert (job.status, job.failure_reason) == ("failed", "cancelled")
+            assert not rows and not index
+    asyncio.run(verify())
+    assert original.read_bytes() == original_bytes
+    derived = tmp_path / "sources" / "derived" / source_id
+    assert not any(p.is_file() for p in derived.rglob("*"))
+    assert _drain_one() is None
+
+
+def test_running_transition_rejects_superseded_start_token(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from hydra.database.models import IngestionJob
+    from hydra.services.ingestion.queue import IngestionQueue
+    from hydra.services.ingestion.service import IngestionService
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+    response = client.post(
+        "/api/sources/ingest",
+        files={"file": ("token.md", b"# Fictional attempt\n", "text/markdown")},
+        data={"background": "true"},
+    )
+    assert response.status_code == 200
+    job_id = response.json()["ingestion"]["job_id"]
+    old_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    new_start = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+    async def exercise():
+        maker = get_session_maker()
+        service = IngestionService()
+        async with maker() as old:
+            job = await old.get(IngestionJob, job_id)
+            retry = job.retry_count
+            await old.rollback()
+            assert await service._update_attempt(old, job_id, retry, "queued", values={"status": "running", "started_at": old_start})
+            await old.commit()
+            job = await old.get(IngestionJob, job_id, populate_existing=True)
+            token = job.started_at
+            assert token is not None
+            await old.rollback()
+            async with maker() as successor:
+                await IngestionQueue(successor).resume_after_restart()
+                await successor.rollback()
+                assert await service._update_attempt(successor, job_id, retry, "queued", values={"status": "running", "started_at": new_start})
+                await successor.commit()
+                current = await successor.get(IngestionJob, job_id, populate_existing=True)
+                successor_token = current.started_at
+                assert successor_token is not None and successor_token != token
+                assert current.retry_count == retry
+            assert not await service._update_attempt(old, job_id, retry, "running", started_at=token, values={"status": "done"})
+            stopped = await service._stopped_result(old, job_id)
+            assert stopped["state"] == "failed" and stopped["stored_status"] == "running"
+            assert stopped["artifacts"] == []
+            assert await service._update_attempt(old, job_id, retry, "running", started_at=successor_token, values={"progress": 17})
+            await old.commit()
+        async with maker() as fresh:
+            current = await fresh.get(IngestionJob, job_id)
+            assert (current.status, current.progress, current.retry_count) == ("running", 17, retry)
+            assert current.started_at == successor_token
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("state, expected_kind", [("done", "source.ingested"), ("failed", "source.ingest.incomplete")])
+def test_foreground_ingest_event_matches_outcome(tmp_path, monkeypatch, state, expected_kind):
+    from hydra.services.ingestion.service import IngestionService
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+
+    async def result(self, session, **kwargs):
+        if state == "failed":
+            return {"state": "failed", "job_id": "synthetic-job", "artifacts": [], "reason": "cancelled"}
+        return {"state": "done", "job_id": "synthetic-job", "artifacts": [{"id": "synthetic-artifact"}]}
+    monkeypatch.setattr(IngestionService, "ingest", result)
+    response = client.post("/api/sources/ingest", files={"file": ("event.md", b"# Fictional event\n", "text/markdown")})
+    assert response.status_code == 200
+    assert response.json()["ingestion"]["state"] == state
+    events = client.get("/api/events").json()["events"]
+    relevant = [event for event in events if event["kind"] in {"source.ingested", "source.ingest.incomplete"}]
+    assert [event["kind"] for event in relevant] == [expected_kind]
+    if state == "failed":
+        assert "did not complete" in relevant[0]["message"]
+    else:
+        assert relevant[0]["message"].startswith("Ingested ")
