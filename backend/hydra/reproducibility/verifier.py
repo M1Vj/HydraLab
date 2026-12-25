@@ -58,7 +58,8 @@ class ManifestVerifier:
                 or manuscript_path.exists()
                 or (path / EVIDENCE_APPENDIX_NAME).exists()
             ):
-                return verify_manuscript_package(manuscript_path, project_root=project_root)
+                # Resolve the manifest exactly once inside the package helper.
+                return verify_manuscript_package(path, project_root=project_root)
         bundle_dir, manifest = _load_manifest(bundle_path_or_manifest)
         if manifest.get("schema") in (MANUSCRIPT_MANIFEST_SCHEMA, EVIDENCE_MANIFEST_SCHEMA):
             return _verify_manuscript_manifest(bundle_dir, manifest, project_root=project_root)
@@ -108,9 +109,9 @@ class ManifestVerifier:
 def verify_manuscript_package(path: Path, *, project_root: Path | None = None) -> VerificationResult:
     """Verify a package's exported snapshot using only files alongside its manifest."""
     manifest_path = path / MANUSCRIPT_MANIFEST_NAME if path.is_dir() else path
-    if manifest_path.is_symlink():
-        return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
     try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
         manifest = json.loads(manifest_path.read_bytes())
     except (ValueError, OSError):
         return VerificationResult(ok=False, hash_mismatches=[MANUSCRIPT_MANIFEST_NAME])
@@ -138,8 +139,8 @@ def _verify_manuscript_manifest(
     mismatches.extend(_manuscript_artifact_mismatches(bundle_dir, manifest.get("artifact_hashes")))
 
     try:
-        if appendix_path.is_symlink():
-            raise ValueError("evidence appendix must be part of the package")
+        if appendix_path.is_symlink() or not appendix_path.is_file():
+            raise ValueError("evidence appendix must be a regular file in the package")
         appendix = EvidenceAppendix.model_validate_json(appendix_path.read_bytes())
     except (ValueError, OSError):
         return VerificationResult(ok=False, hash_mismatches=[*mismatches, EVIDENCE_APPENDIX_NAME])
