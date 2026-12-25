@@ -1,8 +1,52 @@
 import { describe, expect, test } from "bun:test";
-import { activeJsonLayout, defaultLayoutState, migrateWorkspaceState, openPanelInLayout, resetLayout, safeParseWorkspaceState, saveLayoutAs } from "./layout";
+import { activeJsonLayout, defaultLayoutState, migrateWorkspaceState, openPanelInLayout, resetLayout, safeParseWorkspaceState, saveLayoutAs, switchLayout } from "./layout";
 import { defaultWorkbenchLayout } from "./panelRegistry";
 
 describe("workspace layout persistence", () => {
+  test("ignores inherited layout names when switching or restoring", () => {
+    const initial = defaultLayoutState();
+    for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty", "Missing"]) {
+      expect(switchLayout(initial, name)).toBe(initial);
+      expect(activeJsonLayout({ ...initial, activeLayout: name })).toBe(initial.layouts.Default);
+    }
+  });
+
+  test("falls back from inherited Default without treating it as saved", () => {
+    const inherited = defaultWorkbenchLayout();
+    const layouts = Object.create({ Default: inherited });
+    const selected = activeJsonLayout({ activeLayout: "Missing", layouts });
+    expect(selected).not.toBe(inherited);
+    expect(selected).toEqual(defaultWorkbenchLayout());
+  });
+
+  test("explicitly saved own prototype-named layouts remain selectable", () => {
+    for (const name of ["constructor", "__proto__", "hasOwnProperty"]) {
+      const initial = defaultLayoutState();
+      const layout = openPanelInLayout(defaultWorkbenchLayout(), "markdown-editor", { noteId: "synthetic" });
+      const saved = saveLayoutAs(initial, name, layout);
+      expect(Object.hasOwn(saved.layouts, name)).toBe(true);
+      expect(Object.getPrototypeOf(saved.layouts)).toBe(Object.prototype);
+      expect(Object.hasOwn(initial.layouts, name)).toBe(false);
+      const back = switchLayout(saved, "Default");
+      expect(activeJsonLayout(back)).toBe(initial.layouts.Default);
+      expect(activeJsonLayout(switchLayout(back, name))).toBe(layout);
+      const restored = safeParseWorkspaceState(JSON.stringify({ version: 1, projects: { synthetic: saved } })).projects.synthetic;
+      expect(restored.activeLayout).toBe(name);
+      expect(Object.hasOwn(restored.layouts, name)).toBe(true);
+      expect(activeJsonLayout(restored)).toBe(restored.layouts[name]);
+      expect(activeJsonLayout(restored)).not.toBe(restored.layouts.Default);
+      expect(activeJsonLayout(restored)).toEqual(layout);
+    }
+  });
+
+  test("uses explicitly owned entries in a null-prototype layout dictionary", () => {
+    const initial = defaultLayoutState();
+    const layouts = Object.assign(Object.create(null), initial.layouts);
+    const state = { ...initial, layouts };
+    expect(activeJsonLayout(state)).toBe(initial.layouts.Default);
+    expect(switchLayout(state, "constructor")).toBe(state);
+  });
+
   test("round-trips named layouts and active layout", () => {
     const initial = defaultLayoutState();
     const custom = saveLayoutAs(initial, "Focus", openPanelInLayout(defaultWorkbenchLayout(), "markdown-editor", { noteId: "note-1" }));

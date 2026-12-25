@@ -263,8 +263,11 @@ function WorkbenchShell({ project }: { project: ActiveProject }) {
       confirmLabel: "Switch",
     });
     if (!name) return;
+    const previous = store.activeLayoutState().activeLayout;
     store.switchActiveLayout(name);
-    setModel(Model.fromJson(activeJsonLayout(useWorkspaceStore.getState().activeLayoutState())));
+    const selected = useWorkspaceStore.getState().activeLayoutState();
+    // A rejected or unchanged selection must not remount live panels.
+    if (selected.activeLayout !== previous) setModel(Model.fromJson(activeJsonLayout(selected)));
   }
 
   const reviewCount = data.review.data?.counts.pending ?? 0;
