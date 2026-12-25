@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -159,4 +160,58 @@ def test_unreadable_queue_head_does_not_block_following_job(tmp_path, monkeypatc
     assert retried["job_id"] == first
     assert retried["state"] == "done"
     assert jobs()[first]["status"] == jobs()[second]["status"] == "done"
+    assert _drain_one() is None
+
+def test_unreadable_retry_does_not_retain_previous_attempt_hash(tmp_path, monkeypatch):
+    from sqlmodel import select
+
+    from hydra.database.models import IngestionArtifact, IngestionJob
+    from hydra.services.ingestion.service import IngestionService
+    from hydra.services.ingestion.types import IngestionError
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    client = TestClient(create_app())
+    body = b"# Prior attempt\n\nFictional source.\n"
+    response = client.post(
+        "/api/sources/ingest",
+        files={"file": ("retry.md", body, "text/markdown")},
+        data={"background": "true"},
+    )
+    assert response.status_code == 200, response.text
+    job_id = response.json()["ingestion"]["job_id"]
+
+    async def read_job():
+        maker = get_session_maker()
+        async with maker() as session:
+            job = await session.get(IngestionJob, job_id)
+            rows = (await session.exec(
+                select(IngestionArtifact).where(IngestionArtifact.job_id == job_id)
+            )).all()
+            return job.original_content_hash, job.status, job.source_path, len(rows)
+
+    def fail_conversion(self, source):
+        raise IngestionError("synthetic prior conversion failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(IngestionService, "_convert", fail_conversion)
+        assert _drain_one()["state"] == "failed"
+
+    old_hash, status, source_path, artifacts = asyncio.run(read_job())
+    assert (old_hash, status, artifacts) == (hashlib.sha256(body).hexdigest(), "failed", 0)
+
+    original = Path(source_path)
+    original.unlink()
+    original.mkdir()
+    assert client.post(f"/api/ingestion/jobs/{job_id}/retry").json()["job"]["retry_count"] == 1
+    assert _drain_one()["state"] == "failed"
+    assert asyncio.run(read_job()) == ("", "failed", source_path, 0)
+
+    original.rmdir()
+    replacement = b"# Restored attempt\n\nDifferent fictional bytes.\n"
+    original.write_bytes(replacement)
+    assert client.post(f"/api/ingestion/jobs/{job_id}/retry").json()["job"]["retry_count"] == 2
+    assert _drain_one()["state"] == "done"
+    digest, status, stored_path, artifacts = asyncio.run(read_job())
+    assert (digest, status, stored_path) == (hashlib.sha256(replacement).hexdigest(), "done", source_path)
+    assert artifacts > 0
     assert _drain_one() is None

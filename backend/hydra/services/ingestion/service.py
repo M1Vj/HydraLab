@@ -96,6 +96,7 @@ class IngestionService:
         job = job or IngestionJob(source_id=source_id, source_path=str(source_path), status="queued")
         job.status = "running"
         job.progress = 5
+        job.original_content_hash = ""
         job.started_at = _now()
         session.add(job)
         await session.commit()
