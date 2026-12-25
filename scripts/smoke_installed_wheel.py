@@ -8,6 +8,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -71,15 +72,29 @@ def verify_ui(port: int, expected: dict[str, bytes]) -> None:
         conn.close()
 
 
+def isolated_env(root: Path) -> dict[str, str]:
+    # Keep only OS execution essentials; the wheel smoke must never inherit a
+    # workstation's project, credential, proxy, provider, or telemetry settings.
+    essential = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in essential}
+    owned = {
+        "HOME": "home", "USERPROFILE": "home", "TMPDIR": "tmp", "TMP": "tmp", "TEMP": "tmp",
+        "XDG_CONFIG_HOME": "xdg-config", "XDG_DATA_HOME": "xdg-data", "XDG_CACHE_HOME": "xdg-cache",
+        "APPDATA": "appdata", "LOCALAPPDATA": "localappdata", "HYDRA_HOME": "db",
+    }
+    for key, name in owned.items():
+        directory = root / name
+        directory.mkdir(exist_ok=True)
+        env[key] = str(directory)
+    env.update(HYDRALAB_SECRET_STORE="memory", FASTAPI_OTEL_AUTO_CONFIGURE="false", PYTHONNOUSERSITE="1")
+    return env
+
+
 def verify_console_help(root: Path) -> None:
     scripts = Path(sysconfig.get_path("scripts"))
     launcher = scripts / ("hydralab.exe" if os.name == "nt" else "hydralab")
-    env = {
-        key: value for key, value in os.environ.items()
-        if not key.upper().startswith(("HYDRALAB_", "PYTHON"))
-    }
     result = subprocess.run(
-        [str(launcher), "--help"], cwd=root, env=env,
+        [str(launcher), "--help"], cwd=root, env=isolated_env(root),
         check=True, capture_output=True, text=True, timeout=15,
     )
     if not all(flag in result.stdout for flag in ("--project-root", "--app-data-root")):
@@ -87,11 +102,45 @@ def verify_console_help(root: Path) -> None:
     print("Installed HydraLab console command returned expected help")
 
 
+def verify_health(port: int) -> None:
+    expected = {
+        "/healthz": {"status": "ok", "host": "127.0.0.1"},
+        "/api/health": {"status": "ok", "phase": "1"},
+        "/readyz": {"status": "ready", "subsystems": {
+            "sqlite": "ready", "migrations": "ready", "bind_host": "127.0.0.1",
+        }},
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        for path, body in expected.items():
+            conn.request("GET", path)
+            response = conn.getresponse()
+            data = response.read(4097)
+            if response.status != 200 or len(data) > 4096 or json.loads(data) != body:
+                raise ValueError(f"Installed wheel health response did not match: {path}")
+    finally:
+        conn.close()
+
+
+def stop_child(proc) -> None:
+    # Only terminate the process we started. Retain scratch if termination is
+    # unconfirmed rather than removing files under a possibly live writer.
+    if proc.is_alive():
+        proc.terminate()
+    proc.join(timeout=5)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=5)
+    if proc.is_alive():
+        raise RuntimeError("Installed wheel smoke child did not stop; scratch retained")
+    proc.close()
+
+
 def serve_installed(root: Path, project: Path, data: Path) -> None:
     os.chdir(root)
-    for key in list(os.environ):
-        if key.upper().startswith("HYDRALAB_"):
-            del os.environ[key]
+    env = isolated_env(root)
+    os.environ.clear()
+    os.environ.update(env)
 
     from hydra import serve
 
@@ -104,8 +153,10 @@ def smoke(wheel: Path) -> None:
     if sys.prefix == sys.base_prefix:
         raise ValueError("Run the smoke test from a disposable virtual environment")
     expected = expected_ui(wheel)
-    with tempfile.TemporaryDirectory(prefix="hydralab-wheel-") as directory:
-        root = Path(directory)
+    root = Path(tempfile.mkdtemp(prefix="hydralab-wheel-"))
+    proc = None
+    start_attempted = False
+    try:
         verify_console_help(root)
         project = root / "project"
         project.mkdir()
@@ -114,34 +165,50 @@ def smoke(wheel: Path) -> None:
         proc = multiprocessing.get_context("spawn").Process(
             target=serve_installed, args=(root, project, data),
         )
-        proc.start()
+        env = isolated_env(root)
+        ambient = os.environ.copy()
         try:
-            descriptor = data / "runtime" / "backend.json"
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                if proc.exitcode is not None:
-                    raise RuntimeError(f"Installed HydraLab exited early: {proc.exitcode}")
+            os.environ.clear()
+            os.environ.update(env)
+            start_attempted = True
+            proc.start()
+        finally:
+            os.environ.clear()
+            os.environ.update(ambient)
+        descriptor = data / "runtime" / "backend.json"
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if proc.exitcode is not None:
+                raise RuntimeError(f"Installed HydraLab exited early: {proc.exitcode}")
+            try:
+                # The runtime descriptor is written in place before bind. A
+                # partial read is retryable, but invalid complete identity or
+                # malformed health responses must still fail immediately.
                 try:
                     info = json.loads(descriptor.read_text(encoding="utf-8"))
-                    port = info.get("port")
-                    if info.get("pid") != proc.pid or info.get("host") != "127.0.0.1":
-                        raise ValueError("Runtime descriptor does not match the launched loopback child")
-                    if type(port) is not int or not 1 <= port <= 65535:
-                        raise ValueError("Invalid loopback port")
-                    verify_ui(port, expected)
-                    print(f"Installed HydraLab served index and {len(expected) - 1} local assets matching the wheel")
-                    return
-                except (FileNotFoundError, ConnectionError, TimeoutError):
+                except json.JSONDecodeError:
                     time.sleep(0.2)
-            raise TimeoutError("The installed HydraLab loopback server did not become ready")
-        finally:
-            if proc.is_alive():
-                proc.terminate()
-            proc.join(timeout=5)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=5)
-            proc.close()
+                    continue
+                port = info.get("port")
+                if info.get("pid") != proc.pid or info.get("host") != "127.0.0.1":
+                    raise ValueError("Runtime descriptor does not match the launched loopback child")
+                if type(port) is not int or not 8765 <= port < 8800:
+                    raise ValueError("Invalid loopback port")
+                verify_health(port)
+                verify_ui(port, expected)
+                if not proc.is_alive():
+                    raise RuntimeError("Installed HydraLab exited during smoke verification")
+                print(f"Installed HydraLab health, readiness, index and {len(expected) - 1} local assets matched")
+                return
+            except (FileNotFoundError, ConnectionError, TimeoutError):
+                time.sleep(0.2)
+        raise TimeoutError("The installed HydraLab loopback server did not become ready")
+    finally:
+        if start_attempted:
+            if proc is None or proc.pid is None:
+                raise RuntimeError("Installed wheel smoke child start uncertain; scratch retained")
+            stop_child(proc)
+        shutil.rmtree(root)
 
 
 if __name__ == "__main__":
