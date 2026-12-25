@@ -486,7 +486,20 @@ def create_app() -> FastAPI:
             if runtime is not None:
                 runtime.release()
 
-    app = FastAPI(title="Hydra Phase 1 Research API", version="0.1.0", lifespan=lifespan)
+    # Keep framework request instrumentation disabled in the local-first API,
+    # including when a host process has global telemetry providers configured.
+    app = FastAPI(
+        title="Hydra Phase 1 Research API",
+        version="0.1.0",
+        lifespan=lifespan,
+        telemetry={
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        },
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=sorted(HYDRALAB_BRIDGE_ORIGINS),
