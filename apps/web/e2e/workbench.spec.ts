@@ -110,6 +110,8 @@ test("a late note save preserves newer edits and a rejected save can retry", asy
   const sent: string[] = [];
   let releaseLate!: () => void;
   const late = new Promise<void>((resolve) => { releaseLate = resolve; });
+  let releaseNewer!: () => void;
+  const newer = new Promise<void>((resolve) => { releaseNewer = resolve; });
   // Freeze Date.now for the focused editor, not the timers. Explicit keyboard
   // saves keep the sequence deterministic instead of racing idle autosave.
   await page.clock.setFixedTime(new Date("2026-01-01T00:00:00Z"));
@@ -128,6 +130,7 @@ test("a late note save preserves newer edits and a rejected save can retry", asy
     expect(body.title).toBe(note.title);
     expect(body.source_id).toBeNull();
     if (sent.length === 2) await late;
+    if (sent.length === 3) await newer;
     if (sent.length === 4) {
       await route.fulfill({ status: 503, json: { detail: "Synthetic failure" } });
       return;
@@ -153,8 +156,12 @@ test("a late note save preserves newer edits and a rejected save can retry", asy
     const save = () => editor.press("ControlOrMeta+S");
 
     await edit("ordinary save");
+    const firstRefresh = page.waitForRequest((request) =>
+      request.method() === "GET" && new URL(request.url()).pathname === "/api/review-inbox",
+    );
     await save();
     await expect.poll(() => sent.slice()).toEqual(["ordinary save"]);
+    await firstRefresh;
     await expect(status).toHaveText("saved");
 
     await edit("first draft");
@@ -162,17 +169,20 @@ test("a late note save preserves newer edits and a rejected save can retry", asy
     await expect.poll(() => sent.slice()).toEqual(["ordinary save", "first draft"]);
     await edit("newer draft");
     await expect(status).toHaveText("unsaved");
+    // The parent explicitly reloads the review inbox after each successful
+    // save. Observe that request from the held save before checking the draft.
+    const lateRefresh = page.waitForRequest((request) =>
+      request.method() === "GET" && new URL(request.url()).pathname === "/api/review-inbox",
+    );
     releaseLate();
+    await lateRefresh;
     await expect(status).toHaveText("unsaved");
-    // Wait for the delayed response to reach the application before the next
-    // keyboard save; the following request must carry the newer contents.
     await expect(editor).toHaveText("newer draft");
-    // A request still in flight makes save a no-op. Retry the keyboard action
-    // only until it is accepted, with the existing same-request exclusion.
-    await expect(async () => {
-      if (sent.length === 2) await save();
-      expect(sent.slice()).toEqual(["ordinary save", "first draft", "newer draft"]);
-    }).toPass();
+    await save();
+    await expect.poll(() => sent.slice()).toEqual(["ordinary save", "first draft", "newer draft"]);
+    await expect(status).toHaveText("saving");
+    await expect(editor).toHaveText("newer draft");
+    releaseNewer();
     await expect(status).toHaveText("saved");
     await expect(editor).toHaveText("newer draft");
 
@@ -185,5 +195,6 @@ test("a late note save preserves newer edits and a rejected save can retry", asy
     expect(sent).toEqual(["ordinary save", "first draft", "newer draft", "retry draft", "retry draft"]);
   } finally {
     releaseLate();
+    releaseNewer();
   }
 });
