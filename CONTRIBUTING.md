@@ -19,7 +19,7 @@ Python is managed with [`uv`](https://docs.astral.sh/uv/); JavaScript/TypeScript
 
 ## Getting set up
 
-Prerequisites: Python 3.11+, `uv`, and Bun 1.4.4 (matching `packageManager`).
+Prerequisites: Python 3.11+, `uv`, and Bun 1.4.5 (matching `packageManager`).
 
 ```sh
 # Backend dependencies
