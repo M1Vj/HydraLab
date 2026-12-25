@@ -2493,8 +2493,10 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/project/tree")
-    async def project_tree() -> dict[str, object]:
+    async def project_tree(identity_only: bool = False) -> dict[str, object]:
         root = hydra_project_root().resolve()
+        if identity_only:
+            return {"root": str(root)}
         nodes = []
         for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix().lower()):
             relative = path.relative_to(root)

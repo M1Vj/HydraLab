@@ -64,7 +64,7 @@ export function WorkbenchRoot() {
     if (activeProject === verifiedProject) return;
     let disposed = false;
     const stillCurrent = () => !disposed && useWorkspaceStore.getState().activeProject === activeProject;
-    void api.get<{ root: string }>("/api/project/tree").then((tree) => {
+    void api.get<{ root: string }>("/api/project/tree?identity_only=true").then((tree) => {
       if (!stillCurrent()) return;
       resolveConfiguredProject(tree.root, activeProject);
       setRestoreError(null);
@@ -353,7 +353,7 @@ function WelcomeSurface({ initialError, onOpen }: { initialError: Error | null; 
     setError(null);
     setMissing(null);
     try {
-      const tree = await api.get<{ root: string }>("/api/project/tree");
+      const tree = await api.get<{ root: string }>("/api/project/tree?identity_only=true");
       if (request !== generation.current) return;
       onOpen(resolveConfiguredProject(tree.root, requested));
     } catch (caught) {

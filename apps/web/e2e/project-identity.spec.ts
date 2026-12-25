@@ -9,6 +9,7 @@ const recentB = { ...b, exists: true, lastOpenedAt: 1 };
 async function mocks(page: Page) {
   const requests: string[] = [];
   let treeReads = 0;
+  let fullTreeReads = 0;
   let unavailable = false;
   let held: Promise<void> | null = null;
   let release: (() => void) | null = null;
@@ -17,9 +18,15 @@ async function mocks(page: Page) {
     if (route.request().method() !== "GET") { await route.fulfill({ status: 405, json: {} }); return; }
     switch (url.pathname) {
       case "/api/project/tree": {
-        treeReads++;
-        if (held) await held;
-        await route.fulfill(unavailable ? { status: 503, json: { detail: "Synthetic unavailable" } } : { json: { root: a.path, nodes: [], excluded: [] } }); return;
+        if (url.searchParams.get("identity_only") === "true") {
+          treeReads++;
+          if (held) await held;
+          await route.fulfill(unavailable ? { status: 503, json: { detail: "Synthetic unavailable" } } : { json: { root: a.path } });
+        } else {
+          fullTreeReads++;
+          await route.fulfill({ json: { root: a.path, nodes: [], excluded: [] } });
+        }
+        return;
       }
       case "/api/project/objects": requests.push(url.searchParams.get("project_id") ?? ""); await route.fulfill({ json: { project_id: "default", objects: { notes: [], sources: [], claims: [], tasks: [], citations: [], evidence: [] }, counts: {} } }); return;
       case "/api/settings": await route.fulfill({ json: { provider_settings: [], workspace_preferences: {}, global_settings: {} } }); return;
@@ -29,7 +36,7 @@ async function mocks(page: Page) {
     }
   });
   return {
-    requests, treeReads: () => treeReads,
+    requests, treeReads: () => treeReads, fullTreeReads: () => fullTreeReads,
     unavailable: (value: boolean) => { unavailable = value; },
     hold: () => { held = new Promise<void>((resolve) => { release = resolve; }); },
     release: () => { release?.(); held = null; release = null; },
@@ -80,16 +87,19 @@ test("mismatched restore and recent never mount; backend error preserves recents
   const alert = page.getByRole("alert").filter({ hasText: "Open failed" });
   await expect(alert).toContainText("does not match");
   expect(m.requests).toEqual([]);
+  expect(m.fullTreeReads()).toBe(0);
   const before = m.treeReads();
   await recent(page, b.path).click();
   await expect.poll(m.treeReads).toBeGreaterThan(before);
   await expect(alert).toContainText("does not match");
   expect(m.requests).toEqual([]);
+  expect(m.fullTreeReads()).toBe(0);
   m.unavailable(true);
   await welcome(page).click();
   await expect(alert).toContainText("Synthetic unavailable");
   await expect(welcome(page)).toBeEnabled();
   expect(m.requests).toEqual([]);
+  expect(m.fullTreeReads()).toBe(0);
   expect((await persisted(page)).projects[b.path]).toEqual(savedB);
   expect((await persisted(page)).recentProjects).toEqual([recentB]);
   m.unavailable(false);

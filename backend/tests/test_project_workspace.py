@@ -114,3 +114,29 @@ def test_review_inbox_includes_repository_items_and_recovery_journals(tmp_path, 
     item_types = {item["item_type"] for item in payload["items"]}
     assert "note-recovery" in item_types
     assert "source-save-proposal" in item_types
+
+def test_project_tree_identity_only_does_not_traverse(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+    (tmp_path / "fictional.md").write_text("# Fictional", encoding="utf-8")
+    client = TestClient(create_app())
+
+    # The identity-only check must not enumerate the configured project at all.
+    real_rglob = Path.rglob
+
+    def unexpected_tree_read(self, *args, **kwargs):
+        if self == tmp_path.resolve():
+            raise AssertionError("identity check attempted project tree traversal")
+        return real_rglob(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rglob", unexpected_tree_read)
+        response = client.get("/api/project/tree", params={"identity_only": "true"})
+    assert response.status_code == 200
+    assert response.json() == {"root": str(tmp_path.resolve())}
+
+    full = client.get("/api/project/tree")
+    assert full.status_code == 200
+    assert full.json()["root"] == str(tmp_path.resolve())
+    assert any(node["path"] == "fictional.md" for node in full.json()["nodes"])
