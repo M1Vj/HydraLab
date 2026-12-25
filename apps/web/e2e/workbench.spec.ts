@@ -51,6 +51,23 @@ test("close panel persists layout and reset restores it", async ({ page }) => {
   expect(afterReset).not.toEqual(afterClose);
 });
 
+test("invalid and unchanged layout choices keep the mounted Explorer", async ({ page }) => {
+  await page.getByRole("button", { name: "Open existing folder" }).click();
+  const explorer = page.getByRole("region", { name: "Explorer", exact: true });
+  await expect(explorer).toBeVisible();
+  const original = await explorer.elementHandle();
+  for (const name of ["constructor", "Missing", "Default"]) {
+    await page.keyboard.press("ControlOrMeta+K");
+    await page.getByPlaceholder("Search commands, panels, notes, sources...").fill("switch layout");
+    await page.getByText("View: Switch layout", { exact: true }).click();
+    await page.getByRole("textbox", { name: "Switch layout" }).fill(name);
+    await page.getByRole("button", { name: "Switch", exact: true }).click();
+    await expect(page.getByRole("textbox", { name: "Switch layout" })).toHaveCount(0);
+    await expect(explorer).toBeVisible();
+    expect(await explorer.evaluate((current, previous) => current === previous, original)).toBe(true);
+  }
+});
+
 test("explorer to markdown editor open flow", async ({ page }) => {
   await page.getByRole("button", { name: "Open existing folder" }).click();
   await page.getByRole("button", { name: "Explorer" }).click();
