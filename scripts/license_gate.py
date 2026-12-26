@@ -45,11 +45,16 @@ def parse_dependency_register(markdown: str) -> list[LicenseRow]:
     rows: list[LicenseRow] = []
     for raw_line in section.splitlines():
         line = raw_line.strip()
-        if not line.startswith("|") or "---" in line or "SPDX license" in line:
+        if not line.startswith("|"):
             continue
         cells = [cell.strip() for cell in line.strip("|").split("|")]
         if len(cells) < 4:
             raise ValueError(f"Malformed dependency register row (expected >=4 columns): {raw_line.strip()!r}")
+        if cells in (
+            ["Name", "SPDX license", "Provenance", "Role"],
+            ["Name", "SPDX license", "Copyleft?", "Role", "Distribution impact", "Review status", "Notes"],
+        ) or all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+            continue
         rows.append(LicenseRow(name=cells[0], spdx=cells[1], role=cells[3]))
     return rows
 

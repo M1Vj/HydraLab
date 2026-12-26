@@ -8,7 +8,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.license_gate import LicenseRow, evaluate_license_rows, parse_dependency_register
+from scripts.license_gate import (
+    LicenseRow,
+    cleared_bundled_dependencies,
+    evaluate_license_rows,
+    parse_dependency_register,
+)
 from scripts.package_macos import validate_signed_notarized_artifact
 from scripts.release import build_channel_metadata, channel_feed_path
 
@@ -46,6 +51,90 @@ def test_parse_dependency_register_rejects_malformed_row():
 
     with pytest.raises(ValueError, match="Malformed dependency register row"):
         parse_dependency_register(markdown)
+
+
+@pytest.mark.parametrize(
+    "note", ["verify --- required", "SPDX license awaiting correction", "---", ":---:", "SPDX license"]
+)
+def test_license_gate_preserves_rows_with_header_like_notes(note):
+    markdown = (
+        "## Dependency Licensing Register\n\n"
+        "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |\n"
+        "| :--- | ---: | :---: | --- | --- | --- | --- |\n"
+        f"| denied | AGPL-3.0-only | yes | bundled-dependency | synthetic | review | {note} |\n"
+        f"| unknown | UNKNOWN | ? | bundled-dependency | synthetic | review | {note} |\n"
+        f"| blank | | ? | bundled-dependency | synthetic | review | {note} |\n"
+        f"| allowed | MIT | no | bundled-dependency | synthetic | review | {note} |\n"
+        f"| external | AGPL-3.0-only | yes | reference-only | synthetic | review | {note} |\n"
+        "## Next section\n"
+        "| ignored | AGPL-3.0-only | yes | bundled-dependency | synthetic | review | ignored |\n"
+    )
+
+    rows = parse_dependency_register(markdown)
+    assert rows == [
+        LicenseRow("denied", "AGPL-3.0-only", "bundled-dependency"),
+        LicenseRow("unknown", "UNKNOWN", "bundled-dependency"),
+        LicenseRow("blank", "", "bundled-dependency"),
+        LicenseRow("allowed", "MIT", "bundled-dependency"),
+        LicenseRow("external", "AGPL-3.0-only", "reference-only"),
+    ]
+    policy = {"allowed_spdx": {"MIT"}, "denied_spdx_patterns": ("AGPL-3.0-*",)}
+    findings = evaluate_license_rows(rows, **policy)
+    assert [(finding.name, finding.reason) for finding in findings] == [
+        ("denied", "denied SPDX id(s): AGPL-3.0-only"),
+        ("unknown", "unrecognized SPDX id(s): UNKNOWN"),
+        ("blank", "missing SPDX license identifier"),
+    ]
+    assert evaluate_license_rows(rows[3:], **policy) == []
+    assert cleared_bundled_dependencies(rows[3:]) == [
+        {"name": "allowed", "spdx": "MIT", "role": "bundled-dependency"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("header", "divider", "row"),
+    [
+        (
+            "| Name | SPDX license | Provenance | Role |",
+            "| --- | --- | --- | --- |",
+            "| allowed | MIT | synthetic | bundled-dependency |",
+        ),
+        (
+            "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| allowed | MIT | no | bundled-dependency | synthetic | review | normal |",
+        ),
+    ],
+)
+def test_parse_dependency_register_skips_known_headers_and_dividers(header, divider, row):
+    markdown = "\n".join(("## Dependency Licensing Register", header, divider, row))
+    assert parse_dependency_register(markdown) == [LicenseRow("allowed", "MIT", "bundled-dependency")]
+
+
+@pytest.mark.parametrize("row", ["| broken | verify --- required |", "| broken | SPDX license |"])
+def test_parse_dependency_register_rejects_malformed_header_like_rows(row):
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Provenance | Role |\n"
+        "| --- | --- | --- | --- |\n"
+        f"{row}\n"
+    )
+    with pytest.raises(ValueError, match="Malformed dependency register row"):
+        parse_dependency_register(markdown)
+
+
+def test_parse_dependency_register_retains_header_like_data_cells():
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Provenance | Role |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Name | SPDX license | synthetic | bundled-dependency |\n"
+    )
+    rows = parse_dependency_register(markdown)
+    assert rows == [LicenseRow("Name", "SPDX license", "bundled-dependency")]
+    findings = evaluate_license_rows(rows, allowed_spdx={"MIT"}, denied_spdx_patterns=("AGPL-3.0-*",))
+    assert len(findings) == 1
+    assert findings[0].reason == "unrecognized SPDX id(s): SPDX license"
 
 
 def test_real_attribution_register_passes_license_gate():
