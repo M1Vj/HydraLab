@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.license_gate import (
     LicenseRow,
+    _split_dependency_cells,
     cleared_bundled_dependencies,
     evaluate_license_rows,
     parse_dependency_register,
@@ -135,6 +136,110 @@ def test_parse_dependency_register_retains_header_like_data_cells():
     findings = evaluate_license_rows(rows, allowed_spdx={"MIT"}, denied_spdx_patterns=("AGPL-3.0-*",))
     assert len(findings) == 1
     assert findings[0].reason == "unrecognized SPDX id(s): SPDX license"
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("||MIT|synthetic|bundled-dependency|", ["", "MIT", "synthetic", "bundled-dependency"]),
+        ("|name||synthetic|bundled-dependency||", ["name", "", "synthetic", "bundled-dependency", ""]),
+        (r"|name|MIT|synthetic|bundled-dependency|note\||", ["name", "MIT", "synthetic", "bundled-dependency", "note|"]),
+        (r"|name|MIT|synthetic|bundled-dependency|note\|", ["name", "MIT", "synthetic", "bundled-dependency", "note|"]),
+    ],
+)
+def test_split_dependency_cells_preserves_empty_and_escaped_boundaries(row, expected):
+    assert _split_dependency_cells(row) == expected
+
+
+@pytest.mark.parametrize(
+    ("row", "name", "spdx", "role", "reason"),
+    [
+        (
+            r"|synthetic\|alias|AGPL-3.0-only|yes|bundled-dependency|synthetic|review|verify --- required \| note|",
+            "synthetic|alias",
+            "AGPL-3.0-only",
+            "bundled-dependency",
+            "denied SPDX id(s): AGPL-3.0-only",
+        ),
+        (
+            r"|unknown|UNKNOWN||bundled-dependency|synthetic|review|last\|",
+            "unknown",
+            "UNKNOWN",
+            "bundled-dependency",
+            "unrecognized SPDX id(s): UNKNOWN",
+        ),
+        (
+            "|blank||yes|bundled-dependency|synthetic|review||",
+            "blank",
+            "",
+            "bundled-dependency",
+            "missing SPDX license identifier",
+        ),
+        (
+            "|allowed|MIT||bundled-dependency",
+            "allowed",
+            "MIT",
+            "bundled-dependency",
+            None,
+        ),
+        (
+            r"|synthetic\\alias|MIT|no|bundled-dependency|synthetic|review||",
+            r"synthetic\\alias",
+            "MIT",
+            "bundled-dependency",
+            None,
+        ),
+        (
+            r"|external\|alias|AGPL-3.0-only||reference-only|synthetic|review||",
+            "external|alias",
+            "AGPL-3.0-only",
+            "reference-only",
+            None,
+        ),
+    ],
+)
+def test_license_gate_preserves_policy_columns_with_escaped_pipes_and_empty_cells(
+    row, name, spdx, role, reason,
+):
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        f"{row}\n"
+    )
+    rows = parse_dependency_register(markdown)
+    assert rows == [LicenseRow(name, spdx, role)]
+    findings = evaluate_license_rows(rows, allowed_spdx={"MIT"}, denied_spdx_patterns=("AGPL-3.0-*",))
+    assert [(finding.name, finding.reason) for finding in findings] == (
+        [(name, reason)] if reason is not None else []
+    )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "||AGPL-3.0-only|yes|bundled-dependency|synthetic|review|fictitious|",
+        "| |AGPL-3.0-only|yes|bundled-dependency|synthetic|review|fictitious|",
+        "||AGPL-3.0-only|yes|bundled-dependency",
+    ],
+)
+def test_parse_dependency_register_rejects_missing_dependency_name(row):
+    markdown = f"## Dependency Licensing Register\n{row}\n"
+    with pytest.raises(ValueError, match="Malformed dependency register row.*missing dependency name"):
+        parse_dependency_register(markdown)
+
+
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize("location", ["name", "notes"])
+def test_parse_dependency_register_rejects_ambiguous_escaped_pipes(count, location):
+    backslashes = "\\" * count
+    if location == "name":
+        row = f"|synthetic{backslashes}|alias|AGPL-3.0-only|yes|bundled-dependency|synthetic|review|note|"
+    else:
+        row = f"|synthetic|AGPL-3.0-only|yes|bundled-dependency|synthetic|review|note{backslashes}|"
+    markdown = f"## Dependency Licensing Register\n{row}\n"
+    with pytest.raises(ValueError, match="Malformed dependency register row.*ambiguous escaped pipe"):
+        parse_dependency_register(markdown)
 
 
 def test_real_attribution_register_passes_license_gate():

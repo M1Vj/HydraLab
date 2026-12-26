@@ -32,6 +32,17 @@ def load_policy(path: Path = DEFAULT_ALLOWLIST) -> tuple[set[str], tuple[str, ..
     return set(payload["allowed_spdx"]), tuple(payload["denied_spdx_patterns"])
 
 
+def _split_dependency_cells(line: str) -> list[str]:
+    # Support a single GFM pipe escape, but fail closed on longer runs
+    # rather than guessing the delimiter and shifting the policy columns.
+    if re.search(r"\\{2,}\|", line):
+        raise ValueError("Malformed dependency register row (ambiguous escaped pipe)")
+    content = line[1:]  # One structural leading pipe, already checked by the caller.
+    if content.endswith("|") and not content.endswith(r"\|"):
+        content = content[:-1]
+    return [cell.replace(r"\|", "|").strip() for cell in re.split(r"(?<!\\)\|", content)]
+
+
 def parse_dependency_register(markdown: str) -> list[LicenseRow]:
     marker = "## Dependency Licensing Register"
     start = markdown.find(marker)
@@ -47,9 +58,11 @@ def parse_dependency_register(markdown: str) -> list[LicenseRow]:
         line = raw_line.strip()
         if not line.startswith("|"):
             continue
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        cells = _split_dependency_cells(line)
         if len(cells) < 4:
             raise ValueError(f"Malformed dependency register row (expected >=4 columns): {raw_line.strip()!r}")
+        if not cells[0]:
+            raise ValueError("Malformed dependency register row (missing dependency name)")
         if cells in (
             ["Name", "SPDX license", "Provenance", "Role"],
             ["Name", "SPDX license", "Copyleft?", "Role", "Distribution impact", "Review status", "Notes"],
