@@ -321,6 +321,82 @@ def test_parse_dependency_register_keeps_unescaped_headerless_row():
     assert parse_dependency_register(markdown) == [LicenseRow("pkg", "MIT", "bundled-dependency")]
 
 
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        (
+            r"|pkg\|AGPL-3.0-only|yes|bundled-dependency|synthetic|review|note|padding|",
+            "unknown role with escaped pipe",
+        ),
+        (
+            r"|synthetic\|AGPL-3.0-only|strong|bundled-dependency|reference-only|review|note|padding|",
+            "role label in Copyleft",
+        ),
+        (
+            r"|pkg\|alias|MIT|Bundled-Dependency (Phase 2)|reference-only|synthetic|review|note|",
+            "role label in Copyleft",
+        ),
+    ],
+)
+def test_parse_dependency_register_rejects_escaped_rows_with_shifted_role_columns(row, reason):
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        f"{row}\n"
+    )
+    with pytest.raises(ValueError, match=reason):
+        parse_dependency_register(markdown)
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "bundled-dependency", "optional-non-bundled", "dev-tool", "reference-only",
+        "bundled-dependency (Phase 2)", "bundled-dependency (data)", " BUNDLED-DEPENDENCY ",
+    ],
+)
+def test_parse_dependency_register_preserves_known_role_labels_in_escaped_rows(role):
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        rf"|pkg\|alias|MIT|no|{role}|synthetic|review|note|" "\n"
+    )
+    assert parse_dependency_register(markdown) == [LicenseRow("pkg|alias", "MIT", role.strip())]
+
+
+def test_parse_dependency_register_rejects_unknown_role_under_four_column_header_if_escaped():
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Provenance | Role |\n"
+        "| --- | --- | --- | --- |\n"
+        r"|pkg\|alias|MIT|synthetic|unrecognized|" "\n"
+    )
+    with pytest.raises(ValueError, match="unknown role with escaped pipe"):
+        parse_dependency_register(markdown)
+
+
+def test_parse_dependency_register_preserves_free_text_provenance_in_escaped_four_column_row():
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Provenance | Role |\n"
+        "| --- | --- | --- | --- |\n"
+        r"|pkg\|alias|MIT|bundled-dependency|reference-only|" "\n"
+    )
+    assert parse_dependency_register(markdown) == [LicenseRow("pkg|alias", "MIT", "reference-only")]
+
+
+def test_parse_dependency_register_preserves_unescaped_role_behavior():
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "|pkg|MIT|bundled-dependency|unrecognized|synthetic|review|note|\n"
+    )
+    assert parse_dependency_register(markdown) == [LicenseRow("pkg", "MIT", "unrecognized")]
+
+
 def test_real_attribution_register_passes_license_gate():
     rows = parse_dependency_register(Path("ATTRIBUTION.md").read_text(encoding="utf-8"))
 

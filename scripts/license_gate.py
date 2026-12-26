@@ -55,6 +55,10 @@ def parse_dependency_register(markdown: str) -> list[LicenseRow]:
 
     rows: list[LicenseRow] = []
     header_width: int | None = None
+    known_role_labels = {
+        "bundled-dependency", "optional-non-bundled", "dev-tool", "reference-only",
+        "bundled-dependency (phase 2)", "bundled-dependency (data)",
+    }
     for raw_line in section.splitlines():
         line = raw_line.strip()
         if not line.startswith("|"):
@@ -79,6 +83,12 @@ def parse_dependency_register(markdown: str) -> list[LicenseRow]:
                 raise ValueError(
                     f"Malformed dependency register row (expected {header_width} columns with escaped pipe)"
                 )
+            # Escapes can shift policy columns even when width is preserved.
+            # Validate structure here without changing bundled-license evaluation.
+            if cells[3].casefold() not in known_role_labels:
+                raise ValueError("Malformed dependency register row (unknown role with escaped pipe)")
+            if header_width == 7 and cells[2].casefold() in known_role_labels:
+                raise ValueError("Malformed dependency register row (role label in Copyleft? column with escaped pipe)")
         rows.append(LicenseRow(name=cells[0], spdx=cells[1], role=cells[3]))
     return rows
 
