@@ -242,6 +242,85 @@ def test_parse_dependency_register_rejects_ambiguous_escaped_pipes(count, locati
         parse_dependency_register(markdown)
 
 
+@pytest.mark.parametrize(
+    ("header", "divider", "row", "width"),
+    [
+        (
+            "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+            r"|pkg\|AGPL-3.0-only|yes|bundled-dependency|synthetic|review|note|",
+            7,
+        ),
+        (
+            "| Name | SPDX license | Copyleft? | Role | Distribution impact | Review status | Notes |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+            r"|pkg\|alias|MIT|no|bundled-dependency|synthetic|review|note|extra|",
+            7,
+        ),
+        (
+            "| Name | SPDX license | Provenance | Role |",
+            "| --- | --- | --- | --- |",
+            r"|pkg\|alias|AGPL-3.0-only|yes|bundled-dependency|synthetic|review|note|",
+            4,
+        ),
+    ],
+)
+def test_parse_dependency_register_rejects_escaped_rows_with_wrong_header_width(
+    header, divider, row, width,
+):
+    markdown = "\n".join(("## Dependency Licensing Register", header, divider, row))
+    with pytest.raises(
+        ValueError, match=rf"Malformed dependency register row.*expected {width} columns with escaped pipe",
+    ):
+        parse_dependency_register(markdown)
+
+
+def test_license_gate_accepts_escaped_row_under_four_column_header():
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "| Name | SPDX license | Provenance | Role |\n"
+        "| :--- | ---: | --- | :---: |\n"
+        r"|pkg\|alias|AGPL-3.0-only|synthetic|bundled-dependency|" "\n"
+    )
+    rows = parse_dependency_register(markdown)
+    assert rows == [LicenseRow("pkg|alias", "AGPL-3.0-only", "bundled-dependency")]
+    findings = evaluate_license_rows(
+        rows, allowed_spdx={"MIT"}, denied_spdx_patterns=("AGPL-3.0-*",),
+    )
+    assert [(finding.name, finding.reason) for finding in findings] == [
+        ("pkg|alias", "denied SPDX id(s): AGPL-3.0-only"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("", ""),
+        ("| --- | --- | --- | --- |\n", ""),
+        ("", "| Name | SPDX license | Provenance | Role |\n| --- | --- | --- | --- |\n"),
+    ],
+)
+def test_parse_dependency_register_requires_recognized_header_before_escaped_row(before, after):
+    markdown = (
+        "## Dependency Licensing Register\n"
+        f"{before}"
+        r"|pkg\|alias|AGPL-3.0-only|synthetic|bundled-dependency|" "\n"
+        f"{after}"
+    )
+    with pytest.raises(
+        ValueError, match="Malformed dependency register row.*escaped pipe requires a recognized header",
+    ):
+        parse_dependency_register(markdown)
+
+
+def test_parse_dependency_register_keeps_unescaped_headerless_row():
+    markdown = (
+        "## Dependency Licensing Register\n"
+        "|pkg|MIT|synthetic|bundled-dependency|\n"
+    )
+    assert parse_dependency_register(markdown) == [LicenseRow("pkg", "MIT", "bundled-dependency")]
+
+
 def test_real_attribution_register_passes_license_gate():
     rows = parse_dependency_register(Path("ATTRIBUTION.md").read_text(encoding="utf-8"))
 

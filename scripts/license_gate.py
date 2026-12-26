@@ -54,6 +54,7 @@ def parse_dependency_register(markdown: str) -> list[LicenseRow]:
         section = section[:next_heading]
 
     rows: list[LicenseRow] = []
+    header_width: int | None = None
     for raw_line in section.splitlines():
         line = raw_line.strip()
         if not line.startswith("|"):
@@ -66,8 +67,18 @@ def parse_dependency_register(markdown: str) -> list[LicenseRow]:
         if cells in (
             ["Name", "SPDX license", "Provenance", "Role"],
             ["Name", "SPDX license", "Copyleft?", "Role", "Distribution impact", "Review status", "Notes"],
-        ) or all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+        ):
+            header_width = len(cells)
             continue
+        if all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+            continue
+        if r"\|" in line:
+            if header_width is None:
+                raise ValueError("Malformed dependency register row (escaped pipe requires a recognized header)")
+            if len(cells) != header_width:
+                raise ValueError(
+                    f"Malformed dependency register row (expected {header_width} columns with escaped pipe)"
+                )
         rows.append(LicenseRow(name=cells[0], spdx=cells[1], role=cells[3]))
     return rows
 
